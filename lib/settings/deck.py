@@ -17,6 +17,7 @@ from ..common import category_label, collection, deck_query
 from ..config import (
     CATEGORIES,
     COUNTING_MODES,
+    COUNTING_PERCENT_COMPLETED,
     DEFAULT_CATEGORY,
     DEFAULT_COUNTING,
     FIELD_COUNTING,
@@ -56,17 +57,12 @@ class DeckDialog(QDialog):
 
         # Count
         self.counting_combo = QComboBox()
-        for value, label in COUNTING_MODES:
-            self.counting_combo.addItem(label, value)
-        self._select_data(
-            self.counting_combo,
-            self._entry.get("counting", DEFAULT_COUNTING),
-        )
 
         # Note type
         self.notetype_combo = QComboBox()
         self.field_combo = QComboBox()
         self.field_combo.setEditable(True)
+        self._update_counting_choices(self._entry.get("counting", DEFAULT_COUNTING))
 
         # Expression
         self.expression = QLineEdit(str(self._entry.get("expression") or ""))
@@ -99,6 +95,9 @@ class DeckDialog(QDialog):
         buttons.rejected.connect(self.reject)
 
         self.counting_combo.currentIndexChanged.connect(self._update_mode_state)
+        self.category_combo.currentIndexChanged.connect(
+            lambda _: self._update_counting_choices(self._counting())
+        )
         self.notetype_combo.currentIndexChanged.connect(self._notetype_changed)
         self.deck_combo.activated.connect(lambda _index: self._deck_changed())
         line_edit = self.deck_combo.lineEdit()
@@ -205,6 +204,17 @@ class DeckDialog(QDialog):
 
     def _notetype_changed(self) -> None:
         self._populate_fields(self.field_combo.currentText().strip())
+
+    def _update_counting_choices(self, previous: str) -> None:
+        grammar = self.category_combo.currentData() == "grammar"
+        self.counting_combo.blockSignals(True)
+        self.counting_combo.clear()
+        for value, label in COUNTING_MODES:
+            if (value == COUNTING_PERCENT_COMPLETED) == grammar:
+                self.counting_combo.addItem(label, value)
+        self._select_data(self.counting_combo, previous)
+        self.counting_combo.blockSignals(False)
+        self._update_mode_state()
 
     def _counting(self) -> str:
         return str(self.counting_combo.currentData() or DEFAULT_COUNTING)

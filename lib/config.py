@@ -7,6 +7,8 @@ from typing import Any
 
 from aqt import mw
 
+from .client import DEFAULT_URL
+
 ADDON_PACKAGE = __name__.split(".")[0]
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "config.json"
 
@@ -29,6 +31,20 @@ COUNTING_MODES = (
 COUNTING_LABELS = dict(COUNTING_MODES)
 DEFAULT_COUNTING = COUNTING_CARDS
 FIELD_COUNTING = (COUNTING_UNIQUE_FIELD,)
+
+
+def normalize_language(value: str) -> str:
+    value = value.strip().lower()
+    parts = value.split("-")
+    if (
+        len(value) > 35
+        or not value.isascii()
+        or not 2 <= len(parts[0]) <= 8
+        or not parts[0].isalpha()
+        or any(not 1 <= len(part) <= 8 or not part.isalnum() for part in parts[1:])
+    ):
+        raise ValueError("Enter a language tag such as ja or en.")
+    return value
 
 
 def _deep_merge(defaults: dict[str, Any], user: Any) -> dict[str, Any]:
@@ -63,6 +79,12 @@ def load_config() -> dict[str, Any]:
     """Return the current configuration."""
     user_config = mw.addonManager.getConfig(ADDON_PACKAGE) or {}
     config = _deep_merge(load_defaults(), user_config)
+
+    server = config["server"]
+    if server.pop("api_path", None) and str(server.get("url", "")).rstrip("/") in {
+        "https://10ku.net", "https://10ku.net/api/japanese-progress"
+    }:
+        server.update(url=DEFAULT_URL, username="", password="")
 
     # Ignore malformed deck entries
     config["decks"] = [

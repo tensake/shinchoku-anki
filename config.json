@@ -1,10 +1,10 @@
 {
   "server": {
     "enabled": true,
-    "url": "https://10ku.net",
-    "api_path": "/api/japanese-progress",
+    "url": "http://localhost:1040",
     "username": "",
-    "password": ""
+    "password": "",
+    "language": "ja"
   },
   "baselines": {
     "vocabulary": 0,

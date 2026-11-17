@@ -23,6 +23,7 @@ from aqt.qt import (
     QVBoxLayout,
 )
 
+from ..client import Client, DEFAULT_URL
 from ..common import PROFILE_REQUIRED, as_int, category_label
 from ..config import (
     CATEGORIES,
@@ -30,9 +31,10 @@ from ..config import (
     DEFAULT_CATEGORY,
     DEFAULT_COUNTING,
     load_config,
+    normalize_language,
     save_config,
 )
-from ..progress import count_deck_safe, refresh_progress
+from ..progress import count_deck_safe, invalidate_progress, refresh_progress
 from .deck import DeckDialog
 
 
@@ -63,7 +65,7 @@ class SettingsDialog(QDialog):
         server_form.addRow("Enabled", self.server_enabled)
 
         self.server_url = QLineEdit(str(server.get("url") or ""))
-        self.server_url.setPlaceholderText("https://example.com")
+        self.server_url.setPlaceholderText(DEFAULT_URL)
         server_form.addRow("Server URL", self.server_url)
 
         self.username = QLineEdit(str(server.get("username") or ""))
@@ -72,6 +74,17 @@ class SettingsDialog(QDialog):
         self.password = QLineEdit(str(server.get("password") or ""))
         self.password.setEchoMode(QLineEdit.EchoMode.Password)
         server_form.addRow("Password", self.password)
+
+        self.language = QLineEdit(str(server.get("language") or "ja"))
+        self.language.setMaxLength(35)
+        server_form.addRow("Language tag", self.language)
+
+        server_hint = QLabel(
+            "Use the password you set after signing in to Shinchoku. "
+            "The first sync records existing matching items."
+        )
+        server_hint.setWordWrap(True)
+        server_form.addRow(server_hint)
 
         layout.addWidget(server_group)
 
@@ -131,7 +144,10 @@ class SettingsDialog(QDialog):
         baseline_group = QGroupBox("Baselines")
         baseline_form = QFormLayout(baseline_group)
 
-        baseline_hint = QLabel("Add baselines for things that are not in Anki.")
+        baseline_hint = QLabel(
+            "Starting counts are added on the first sync for each metric. "
+            "Grammar is a percentage used when no grammar deck is configured."
+        )
         baseline_hint.setWordWrap(True)
         baseline_form.addRow(baseline_hint)
 
@@ -139,7 +155,7 @@ class SettingsDialog(QDialog):
         self.baseline_spins: dict[str, QSpinBox] = {}
         for category in CATEGORIES:
             spin = QSpinBox()
-            spin.setRange(0, 10_000_000)
+            spin.setRange(0, 100 if category == "grammar" else 10_000_000)
             spin.setValue(max(0, as_int(baselines.get(category), 0)))
             self.baseline_spins[category] = spin
             baseline_form.addRow(category_label(category), spin)
@@ -285,24 +301,20 @@ class SettingsDialog(QDialog):
         self._refresh_table()
 
     def _save(self) -> None:
-        url = self.server_url.text().strip()
-        if self.server_enabled.isChecked() and not url:
-            QMessageBox.warning(
-                self,
-                "Shinchoku",
-                "Please enter the server URL, or disable the progress server.",
-            )
-            return
-
-        server = dict(self.config.get("server", {}))
+        server = dict(self.config["server"])
         server.update(
-            {
-                "enabled": self.server_enabled.isChecked(),
-                "url": url,
-                "username": self.username.text(),
-                "password": self.password.text(),
-            }
+            enabled=self.server_enabled.isChecked(),
+            url=self.server_url.text().strip(),
+            username=self.username.text().strip(),
+            password=self.password.text(),
         )
+        try:
+            server["language"] = normalize_language(self.language.text())
+            if server["enabled"]:
+                server["url"] = Client(server).origin
+        except ValueError as error:
+            QMessageBox.warning(self, "Shinchoku", str(error))
+            return
 
         self.config["server"] = server
         self.config["decks"] = [dict(entry) for entry in self.decks]
@@ -311,6 +323,7 @@ class SettingsDialog(QDialog):
         }
 
         save_config(self.config)
+        invalidate_progress()
         refresh_progress(force=True)
         self.accept()
 

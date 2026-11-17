@@ -1,40 +1,43 @@
 from __future__ import annotations
 
-import base64
 import html
-import json
+import hashlib
 import re
 import time
-from collections.abc import Mapping
 from typing import Any
-from urllib import parse, request
-from urllib.error import HTTPError, URLError
+from uuid import uuid4
 
 from anki.utils import strip_html
 from aqt import mw
 from aqt.operations import QueryOp
 
+from .client import Client
 from .common import as_int, deck_query, quote_search
 from .config import (
     CATEGORIES,
+    CONFIG_PATH,
+    COUNTING_LABELS,
     COUNTING_CARDS,
     COUNTING_PERCENT_COMPLETED,
     DEFAULT_CATEGORY,
     DEFAULT_COUNTING,
+    normalize_language,
     load_config,
 )
 
-_API_DEFAULT = "/api/japanese-progress"
-_REQUEST_TIMEOUT = 10
-_REFRESH_MINUTES = 30
-_RETRY_SECONDS = 60
+from .sync import Snapshot, synchronize
+
+_SYNC_PATH = CONFIG_PATH.parent / "user_files" / "sync.sqlite3"
+_COLLECTION_KEY = "shinchoku_collection_id"
+_REFRESH_SECONDS = 30 * 60
 
 _cache: dict[str, Any] = {
     "data": None,
-    "counts": None,
     "error": None,
     "fetched_at": 0.0,
     "running": False,
+    "generation": 0,
+    "dirty": True,
 }
 
 _DISPLAY_STYLE = (
@@ -82,36 +85,36 @@ def _note_value(note, field: str) -> str:
     return " ".join(value.split())
 
 
-def count_deck(col, entry: dict[str, Any]) -> tuple[float, int | None]:
-    """Return a deck's value and, for percentage modes, its card total."""
-    counting = str(entry.get("counting") or DEFAULT_COUNTING)
+def _deck_items(col, entry: dict[str, Any]) -> tuple[set[str], set[int], set[int]]:
+    """Return additive item IDs or the eligible and studied card IDs for grammar."""
+    counting = entry.get("counting") or DEFAULT_COUNTING
     query = _combine_query(entry, _expression_filter(entry))
 
     if counting == COUNTING_PERCENT_COMPLETED:
-        total = len(col.find_cards(query))
-        if not total:
-            return 0.0, 0
-
-        completed = len(col.find_cards(f"{query} -is:new"))
-        return min(100.0, completed / total * 100.0), total
-
+        return set(), set(col.find_cards(query)), set(col.find_cards(f"{query} -is:new"))
     if counting == COUNTING_CARDS:
-        return len(col.find_cards(query)), None
+        return {f"card:{card_id}" for card_id in col.find_cards(query)}, set(), set()
 
     note_ids = col.find_notes(query)
     field = str(entry.get("field") or "").strip()
     if not field:
-        # Without a field, fall back to distinct notes.
-        return len(note_ids), None
+        return {f"note:{note_id}" for note_id in note_ids}, set(), set()
 
-    seen: set[str] = set()
+    items = set()
     for note_id in note_ids:
-        note = col.get_note(note_id)
-        value = _note_value(note, field)
+        value = _note_value(col.get_note(note_id), field).casefold()
         if value:
-            seen.add(value.casefold())
+            digest = hashlib.sha256(value.encode()).hexdigest()
+            items.add(f"field:{digest}")
+    return items, set(), set()
 
-    return len(seen), None
+
+def count_deck(col, entry: dict[str, Any]) -> tuple[float, int | None]:
+    """Return a deck's displayed value and, for percentages, its card total."""
+    items, eligible, studied = _deck_items(col, entry)
+    if entry.get("counting") == COUNTING_PERCENT_COMPLETED:
+        return (len(studied) / len(eligible) * 100 if eligible else 0.0), len(eligible)
+    return len(items), None
 
 
 def count_deck_safe(col, entry: dict[str, Any]) -> tuple[float, int | None] | None:
@@ -123,251 +126,145 @@ def count_deck_safe(col, entry: dict[str, Any]) -> tuple[float, int | None] | No
         return None
 
 
-def _collect_counts(col, config: dict[str, Any]) -> dict[str, int | float]:
+def collect_snapshot(col, config: dict[str, Any]) -> Snapshot:
+    source_id = col.get_config(_COLLECTION_KEY)
+    if not source_id:
+        source_id = str(uuid4())
+        col.set_config(_COLLECTION_KEY, source_id)
+
     baselines = config.get("baselines", {})
-    counts: dict[str, int | float] = {
-        category: max(0, as_int(baselines.get(category, 0))) for category in CATEGORIES
+    starting_counts = {
+        metric: max(0, as_int(baselines.get(metric, 0))) for metric in ("vocabulary", "kanji")
     }
+    items: dict[str, set[str]] = {
+        metric: set() for metric, amount in starting_counts.items() if amount
+    }
+    eligible: set[int] = set()
+    studied: set[int] = set()
+    grammar_configured = False
 
-    # Weighted sums of percentage decks, so multiple percentage decks in one
-    # category are combined by their card counts.
-    percentage_totals: dict[str, list[float]] = {}
-
-    for entry in config.get("decks", []):
-        category = str(entry.get("category") or DEFAULT_CATEGORY)
-        if category not in counts:
-            continue
-
-        result = count_deck_safe(col, entry)
-        if result is None:
-            continue
-
-        value, total = result
-        if total is None:
-            counts[category] += max(0, int(value))
+    for entry in config["decks"]:
+        deck = entry["deck"]
+        if col.decks.id_for_name(deck) is None:
+            raise ValueError(f"Deck {deck!r} was not found. Update its Shinchoku settings.")
+        category = entry.get("category") or DEFAULT_CATEGORY
+        counting = entry.get("counting") or DEFAULT_COUNTING
+        percentage = counting == COUNTING_PERCENT_COMPLETED
+        if (
+            category not in CATEGORIES
+            or counting not in COUNTING_LABELS
+            or (category == "grammar") != percentage
+        ):
+            raise ValueError(
+                f"Check the category and counting mode for {deck!r}. "
+                "Grammar uses deck completion."
+            )
+        deck_items, deck_eligible, deck_studied = _deck_items(col, entry)
+        if percentage:
+            grammar_configured = True
+            eligible.update(deck_eligible)
+            studied.update(deck_studied)
         else:
-            bucket = percentage_totals.setdefault(category, [0.0, 0.0])
-            bucket[0] += value * total
-            bucket[1] += total
+            items.setdefault(category, set()).update(deck_items)
 
-    for category, (weighted_sum, total) in percentage_totals.items():
-        if total:
-            counts[category] = round(min(100.0, weighted_sum / total), 2)
-
-    return counts
-
-
-def _endpoint(server: dict[str, Any]) -> str | None:
-    raw_url = str(server.get("url") or "").strip()
-    if not raw_url:
-        return None
-
-    if "://" not in raw_url:
-        raw_url = "https://" + raw_url
-
-    parts = parse.urlsplit(raw_url)
-    if parts.scheme not in ("http", "https"):
-        raise ValueError("server URL must start with http:// or https://")
-
-    if parts.path and parts.path != "/":
-        # The user supplied a complete API URL.
-        path = parts.path
-    else:
-        path = str(server.get("api_path") or _API_DEFAULT).strip()
-        if not path.startswith("/"):
-            path = "/" + path
-
-    return parse.urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+    grammar = None
+    if grammar_configured:
+        grammar = round(len(studied) / len(eligible) * 100, 2) if eligible else 0.0
+    elif (baseline := as_int(baselines.get("grammar"))) > 0:
+        grammar = float(min(100, baseline))
+    return Snapshot(
+        source_id, normalize_language(config["server"]["language"]), items, starting_counts, grammar
+    )
 
 
-def _api_value(value) -> int | float:
-    number = round(float(value), 2)
-    return int(number) if number.is_integer() else number
+def _configured(server: dict[str, Any]) -> bool:
+    return bool(server.get("url") and server.get("username") and server.get("password"))
 
 
-def _fetch_progress(
-    server: dict[str, Any], counts: Mapping[str, int | float]
-) -> dict[str, Any]:
-    endpoint = _endpoint(server)
-    if not endpoint:
-        raise ValueError("server URL is empty")
-
-    params = {category: _api_value(counts.get(category, 0)) for category in CATEGORIES}
-    url = f"{endpoint}?{parse.urlencode(params)}"
-
-    headers = {
-        "Accept": "application/json",
-        "User-Agent": "Shinchoku/0.1",
-    }
-
-    username = str(server.get("username") or "")
-    if username:
-        password = str(server.get("password") or "")
-        token = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
-        headers["Authorization"] = f"Basic {token}"
-
-    req = request.Request(url, headers=headers)
-
-    # Retry once on transient network failures. The request runs in a
-    # background thread, so a short sleep does not block the UI.
-    last_error: Exception | None = None
-    for attempt in range(2):
-        try:
-            with request.urlopen(req, timeout=_REQUEST_TIMEOUT) as response:
-                body = response.read().decode("utf-8")
-            break
-        except HTTPError as exc:
-            raise RuntimeError(f"server returned HTTP {exc.code}") from exc
-        except (URLError, OSError) as exc:
-            last_error = exc
-            if attempt == 0:
-                time.sleep(1)
-    else:
-        raise RuntimeError(f"could not reach server ({last_error})") from last_error
-
-    try:
-        payload = json.loads(body)
-    except json.JSONDecodeError as exc:
-        raise RuntimeError("server returned invalid JSON") from exc
-
-    if not isinstance(payload, dict):
-        raise TypeError("server returned an unexpected response")
-
-    try:
-        percentage = float(payload["percentage"])
-    except (KeyError, TypeError, ValueError) as exc:
-        raise RuntimeError("server response has no percentage") from exc
-
-    stage = payload.get("stage")
-    if not isinstance(stage, dict):
-        stage = {}
-
-    return {
-        "percentage": percentage,
-        "stage_title": str(stage.get("title") or ""),
-        "jp_title": str(stage.get("jp_title") or ""),
-        "description": str(stage.get("description") or ""),
-        "raw": payload,
-    }
+def _is_stale() -> bool:
+    if _cache["error"]:
+        # Retry a failed upload via the menu or after the normal refresh interval.
+        return time.monotonic() - _cache["fetched_at"] >= _REFRESH_SECONDS
+    return bool(_cache["dirty"]) or time.monotonic() - _cache["fetched_at"] >= _REFRESH_SECONDS
 
 
-def _is_stale(config: dict[str, Any]) -> bool:
-    server = config.get("server", {})
-    if not server.get("enabled", True):
-        return False
-
-    fetched_at = float(_cache["fetched_at"] or 0.0)
-    return (time.time() - fetched_at) >= _REFRESH_MINUTES * 60
-
-
-def _finish_refresh() -> None:
-    _cache["running"] = False
-
-    # Refresh the main page so the new value appears immediately.
+def _refresh_finished(generation: int, *, result=None, error=None) -> None:
+    if generation != _cache["generation"]:
+        return
+    _cache.update(running=False, error=error, fetched_at=time.monotonic())
+    if result is not None:
+        _cache["data"] = result
     if mw.state == "deckBrowser" and mw.col is not None:
         mw.deckBrowser.refresh()
 
 
-def _mark_fetched() -> None:
-    """Record a successful refresh and repaint the deck browser."""
-    _cache["error"] = None
-    _cache["fetched_at"] = time.time()
-    _finish_refresh()
-
-
-def _mark_failed(error: str) -> None:
-    """Remember a failure but retry soon instead of after a full interval."""
-    _cache["error"] = error
-    _cache["fetched_at"] = time.time() - _REFRESH_MINUTES * 60 + _RETRY_SECONDS
-
-
-def _on_count_failure(exc: Exception) -> None:
-    print(f"Shinchoku: could not calculate progress: {exc}")
-    _mark_failed(str(exc))
-    _finish_refresh()
-
-
-def _on_fetch_failure(exc: Exception) -> None:
-    print(f"Shinchoku: could not fetch progress: {exc}")
-    _mark_failed(str(exc))
-    _finish_refresh()
-
-
-def _after_counts(config: dict[str, Any], counts: Mapping[str, int | float]) -> None:
-    _cache["counts"] = counts
-    server = config.get("server", {})
-
-    if not server.get("enabled", True):
-        _mark_fetched()
-        return
-
-    QueryOp(
-        parent=mw,
-        op=lambda _col: _fetch_progress(server, counts),
-        success=_after_fetch,
-    ).failure(_on_fetch_failure).without_collection().run_in_background()
-
-
-def _after_fetch(result: dict[str, Any]) -> None:
-    _cache["data"] = result
-    _mark_fetched()
-
-
 def refresh_progress(force: bool = False) -> None:
-    """Recalculate deck counts and fetch a new percentage in the background."""
-    if _cache["running"]:
-        return
-
+    """Read Anki in a collection operation and sync over HTTP off the UI thread."""
     config = load_config()
-    if not force and not _is_stale(config):
+    server = config["server"]
+    if (
+        _cache["running"]
+        or mw.col is None
+        or not server.get("enabled", True)
+        or not _configured(server)
+        or (not force and not _is_stale())
+    ):
         return
 
-    _cache["running"] = True
+    generation = _cache["generation"]
+    _cache.update(running=True, dirty=False)
+
+    def failed(error: Exception) -> None:
+        _refresh_finished(generation, error=str(error))
+
+    def collected(snapshot: Snapshot) -> None:
+        if generation != _cache["generation"]:
+            return
+        QueryOp(
+            parent=mw,
+            op=lambda _col: synchronize(Client(server), _SYNC_PATH, snapshot),
+            success=lambda result: _refresh_finished(generation, result=result),
+        ).failure(failed).without_collection().run_in_background()
 
     QueryOp(
         parent=mw,
-        op=lambda col: _collect_counts(col, config),
-        success=lambda counts: _after_counts(config, counts),
-    ).failure(_on_count_failure).run_in_background()
+        op=lambda col: collect_snapshot(col, config),
+        success=collected,
+    ).failure(failed).run_in_background()
+
+
+def mark_collection_changed(changes, _handler) -> None:
+    if changes.card or changes.note or changes.deck or changes.tag or changes.notetype:
+        _cache["dirty"] = True
 
 
 def invalidate_progress() -> None:
-    """Forget cached values, e.g. when a profile is opened."""
-    _cache["data"] = None
-    _cache["counts"] = None
-    _cache["error"] = None
-    _cache["fetched_at"] = 0.0
-    _cache["running"] = False
+    """Keep callbacks from one profile or account from repainting another."""
+    _cache.update(
+        data=None, error=None, fetched_at=0.0, running=False, dirty=True,
+        generation=_cache["generation"] + 1,
+    )
 
 
 def _display_text(config: dict[str, Any]) -> str:
-    server = config.get("server", {})
-
+    server = config["server"]
     if not server.get("enabled", True):
-        return "Japanese Progress: server synchronization is disabled."
-
-    data = _cache["data"]
-    if data:
-        text = f"Japanese Progress: {data['percentage']:.2f}%."
-        if data["percentage"] <= 0:
-            text += " Did you configure Shinchoku correctly?"
-        elif data.get("stage_title"):
-            text += f" You are {data['stage_title']}."
-
-        return text
-
-    if _cache["error"]:
-        return "Japanese Progress: unavailable (server unreachable)."
-
+        return "Shinchoku sync is disabled."
+    if not _configured(server):
+        return "Shinchoku: Connect your account under Tools > Shinchoku: Configure."
     if _cache["running"]:
-        return "Japanese Progress: loading..."
-
-    return "Japanese Progress: not loaded yet."
+        return "Shinchoku: Syncing learning activity..."
+    if _cache["error"]:
+        return f"Shinchoku: {_cache['error']}"
+    if data := _cache["data"]:
+        stage = f" ({data['stage_title']})" if data["stage_title"] else ""
+        return f"Japanese Progress: {data['percentage']:.2f}%{stage}."
+    return "Shinchoku: Waiting to sync."
 
 
 def render_progress() -> str:
     config = load_config()
-    if _is_stale(config):
+    if _is_stale():
         refresh_progress()
 
     text = html.escape(_display_text(config))
