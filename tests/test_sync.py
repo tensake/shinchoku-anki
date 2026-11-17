@@ -64,8 +64,11 @@ class SyncTests(unittest.TestCase):
             synchronize(client, db, snapshot)
             snapshot.items["vocabulary"] = {"a", "b", "c"}
             synchronize(client, db, snapshot)
+            events = list(client.events.values())
+            self.assertEqual(events[0]["metadata"], {"baseline": True})
+            self.assertNotIn("metadata", events[2])
             self.assertEqual(
-                [(event["metric"], event["amount"]) for event in client.events.values()],
+                [(event["metric"], event["amount"]) for event in events],
                 [("vocabulary", 12), ("grammar", 25.0), ("vocabulary", 1), ("grammar", 0.0)],
             )
 
@@ -138,6 +141,8 @@ class SyncTests(unittest.TestCase):
                     json.dumps(logs),
                 )
                 self.assertTrue(all(event["id"] and event["external_id"] for event in logs))
+                vocab = next(event for event in logs if event["metric"] == "vocabulary")
+                self.assertEqual(vocab["metadata"], {"baseline": True})
             finally:
                 collection.close()
 

@@ -13,7 +13,7 @@ For a hosted instance, set the server URL to its final HTTPS origin. The account
 
 ## What sync records
 
-- The first sync records current matching vocabulary and kanji items plus any starting baselines. These are dated at sync time. Later syncs log additions the first time an item matches. Changing a baseline later applies only to a metric that has yet to sync.
+- The first sync records current matching vocabulary and kanji items plus any starting baselines. These are dated at sync time and tagged as an opening baseline so Shinchoku can exclude them from Daily activity. Later syncs log additions the first time an item matches. Changing a baseline later applies only to a metric that has yet to sync.
 - Overlapping deck rules are deduplicated within a metric and counting mode. Use the same counting mode for overlapping rules. Unique-by-field matching ignores surrounding whitespace, repeated whitespace, HTML and letter case. Field contents stay in Anki.
 - Grammar rules send a snapshot of the percentage of matching cards that have been studied. Overlapping grammar rules count each card once. If you have no grammar rules, a nonzero grammar baseline supplies a snapshot.
 - Removing cards or changing a deck rule does not subtract previously recorded learning. Correct an erroneous event using the server API.

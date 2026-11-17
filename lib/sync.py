@@ -66,7 +66,7 @@ def synchronize(client: Client, database: Path, snapshot: Snapshot) -> dict:
 def _queue_events(db: sqlite3.Connection, scope: str, snapshot: Snapshot) -> None:
     timestamp = datetime.now(timezone.utc).isoformat()
 
-    def queue(metric: str, amount: int | float) -> None:
+    def queue(metric: str, amount: int | float, *, baseline: bool = False) -> None:
         payload = {
             "metric": metric,
             "amount": amount,
@@ -75,6 +75,8 @@ def _queue_events(db: sqlite3.Connection, scope: str, snapshot: Snapshot) -> Non
             "occurred_at": timestamp,
             "external_id": str(uuid4()),
         }
+        if baseline:
+            payload["metadata"] = {"baseline": True}
         db.execute(
             "INSERT INTO events (scope, payload) VALUES (?, ?)", (scope, json.dumps(payload))
         )
@@ -95,7 +97,7 @@ def _queue_events(db: sqlite3.Connection, scope: str, snapshot: Snapshot) -> Non
             if initialized:
                 amount += snapshot.baselines.get(metric, 0)
             if amount:
-                queue(metric, amount)
+                queue(metric, amount, baseline=initialized)
 
         if snapshot.grammar is not None:
             changed = db.execute(
