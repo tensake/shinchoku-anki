@@ -16,7 +16,7 @@ package.__path__ = [str(Path(__file__).resolve().parents[1])]
 sys.modules[package.__name__] = package
 set_lang("en_US")
 
-from test_addon.lib.client import Client, server_origin
+from test_addon.lib.client import Client, _account_key, server_origin
 from test_addon.lib.progress import collect_snapshot
 from test_addon.lib.sync import Snapshot, synchronize
 
@@ -52,6 +52,19 @@ class SyncTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 server_origin(url)
 
+    def test_password_derivation_matches_miiru(self):
+        credential, wrapping_key = _account_key(
+            "fixture password 日本語", "AAECAwQFBgcICQoLDA0ODw=="
+        )
+        self.assertEqual(
+            credential,
+            "sk1.166af7075aabed68c89ce6fb0ea5bc3f2110a0cfd57ae27b455ec75e885270d8",
+        )
+        self.assertEqual(
+            wrapping_key.hex(),
+            "9b3f1c8998bf0eba6526bea95e0bb9b040f28855a371226e838e9033b628b1b9",
+        )
+
     def test_sync_counts_each_item_once_and_only_sends_changed_grammar(self):
         with TemporaryDirectory() as directory:
             db = Path(directory) / "sync.sqlite3"
@@ -72,6 +85,22 @@ class SyncTests(unittest.TestCase):
                 [("vocabulary", 12), ("grammar", 25.0), ("vocabulary", 1), ("grammar", 0.0)],
             )
 
+    def test_study_time_sends_only_new_answer_time_for_each_utc_day(self):
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "sync.sqlite3"
+            client = FakeClient()
+            snapshot = Snapshot("profile", "ja", {}, {}, None, {"2026-11-19": 1800000})
+            synchronize(client, db, snapshot)
+            synchronize(client, db, snapshot)
+            snapshot.study_ms["2026-11-19"] = 2700000
+            synchronize(client, db, snapshot)
+            self.assertEqual(
+                [(event["metric"], event["amount"], event["occurred_at"])
+                 for event in client.events.values()],
+                [("study_time", 0.5, "2026-11-19T00:00:00Z"),
+                 ("study_time", 0.25, "2026-11-19T00:00:00Z")],
+            )
+
     def test_retry_keeps_exact_payload_after_server_commits(self):
         with TemporaryDirectory() as directory:
             db = Path(directory) / "sync.sqlite3"
@@ -89,9 +118,16 @@ class SyncTests(unittest.TestCase):
             collection = Collection(str(Path(directory) / "collection.anki2"))
             try:
                 config = self.populate_collection(collection)
+                card_id = collection.find_cards('deck:"Japanese"')[0]
+                collection.db.execute(
+                    "INSERT INTO revlog (id,cid,usn,ease,ivl,lastIvl,factor,time,type) "
+                    "VALUES (1795046400000, ?, 0, 3, 1, 0, 2500, 12400, 0)",
+                    card_id,
+                )
                 snapshot = collect_snapshot(collection, config)
                 self.assertEqual(len(snapshot.items["vocabulary"]), 1)
                 self.assertEqual(snapshot.grammar, 50.0)
+                self.assertEqual(snapshot.study_ms, {"2026-11-19": 12400})
                 self.assertEqual(collect_snapshot(collection, config).collection_id, snapshot.collection_id)
             finally:
                 collection.close()

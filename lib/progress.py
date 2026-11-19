@@ -126,6 +126,27 @@ def count_deck_safe(col, entry: dict[str, Any]) -> tuple[float, int | None] | No
         return None
 
 
+def _study_time(col, decks: list[dict[str, Any]]) -> dict[str, int]:
+    # A card can be covered by several rules or both a parent and child deck.
+    queries = {deck_query(entry["deck"], bool(entry.get("include_subdecks", True)))
+               for entry in decks}
+    cards = sorted({card for query in queries for card in col.find_cards(query)})
+    by_day: dict[str, int] = {}
+    for start in range(0, len(cards), 900):
+        batch = cards[start:start + 900]
+        marks = ",".join("?" for _ in batch)
+        rows = col.db.all(
+            f"""SELECT date(id / 1000, 'unixepoch') AS day, sum(time)
+                FROM revlog WHERE cid IN ({marks}) AND ease BETWEEN 1 AND 4
+                AND type IN (0, 1, 2, 3) AND time > 0 GROUP BY day""",
+            *batch,
+        )
+        for day, elapsed in rows:
+            if day:
+                by_day[day] = by_day.get(day, 0) + elapsed
+    return by_day
+
+
 def collect_snapshot(col, config: dict[str, Any]) -> Snapshot:
     source_id = col.get_config(_COLLECTION_KEY)
     if not source_id:
@@ -173,7 +194,8 @@ def collect_snapshot(col, config: dict[str, Any]) -> Snapshot:
     elif (baseline := as_int(baselines.get("grammar"))) > 0:
         grammar = float(min(100, baseline))
     return Snapshot(
-        source_id, normalize_language(config["server"]["language"]), items, starting_counts, grammar
+        source_id, normalize_language(config["server"]["language"]), items, starting_counts, grammar,
+        _study_time(col, config["decks"]),
     )
 
 
