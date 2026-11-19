@@ -11,7 +11,7 @@ import os
 import re
 from urllib import request
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
 DEFAULT_URL = "http://localhost:1040"
@@ -48,17 +48,48 @@ def server_origin(value: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, "", "", ""))
 
 
-def _private_record(payload: dict, key: bytes, origin: str) -> dict:
+def _aesgcm():
     try:
         from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     except ImportError:
-        raise RuntimeError("Private uploads need cryptography installed in Anki's Python environment.") from None
+        raise RuntimeError("Encrypted logs need cryptography installed in Anki's Python environment.") from None
+    return AESGCM
 
+
+def _account_key(password: str, salt: str) -> tuple[str, bytes]:
+    salt_bytes = base64.b64decode(salt, validate=True)
+    if len(salt_bytes) != 16:
+        raise ValueError("Invalid Shinchoku account salt.")
+    root = hashlib.pbkdf2_hmac("sha256", password.encode(), salt_bytes, 600_000, dklen=32)
+    credential = "sk1." + hmac.digest(root, b"shinchoku-sign-in-v1", "sha256").hex()
+    wrapping = hmac.digest(root, b"shinchoku-key-wrapping-v1", "sha256")
+    return credential, wrapping
+
+
+def _unwrap_key(wrapped: dict, salt: str, wrapping: bytes) -> bytes:
+    if wrapped.get("salt") != salt:
+        raise RuntimeError("Shinchoku account credentials changed. Try syncing again.")
+    nonce = base64.b64decode(wrapped["nonce"], validate=True)
+    ciphertext = base64.b64decode(wrapped["ciphertext"], validate=True)
+    if len(nonce) != 12 or len(ciphertext) != 48:
+        raise RuntimeError("Invalid Shinchoku log key.")
+    cipher = _aesgcm()(wrapping)
+    from cryptography.exceptions import InvalidTag
+
+    try:
+        return cipher.decrypt(
+            nonce, ciphertext, f"shinchoku-log-key-v1:{salt}".encode()
+        )
+    except InvalidTag:
+        raise RuntimeError("Could not open the Shinchoku log key.") from None
+
+
+def _private_record(payload: dict, key: bytes, origin: str) -> dict:
     identity = f"anki-private-id-v1\0{origin}\0{payload['external_id']}".encode()
     external_id = hmac.new(key, identity, hashlib.sha256).hexdigest()
     nonce = os.urandom(12)
     data = json.dumps({"kind": "metric", "entry": payload}).encode()
-    ciphertext = AESGCM(key).encrypt(
+    ciphertext = _aesgcm()(key).encrypt(
         nonce, data, f"shinchoku-private-v1:{external_id}".encode()
     )
     return {
@@ -78,27 +109,54 @@ class _NoRedirects(request.HTTPRedirectHandler):
 class Client:
     def __init__(self, server: dict) -> None:
         self.origin = server_origin(str(server.get("url") or ""))
-        key = os.environ.get("SHINCHOKU_PRIVATE_KEY")
-        if key is not None and re.fullmatch(r"[0-9a-fA-F]{64}", key) is None:
-            raise ValueError("SHINCHOKU_PRIVATE_KEY must contain 64 hex characters.")
-        self.private_key = bytes.fromhex(key) if key is not None else None
-
-        username = str(server.get("username") or "").strip()
-        password = str(server.get("password") or "")
-        if not username or not password or ":" in username:
+        self.private_key: bytes | None = None
+        self.username = str(server.get("username") or "").strip()
+        self.password = str(server.get("password") or "")
+        if not self.username or not self.password or ":" in self.username:
             raise ValueError("Enter your Shinchoku username and password in Anki settings.")
-        token = base64.b64encode(f"{username}:{password}".encode()).decode("ascii")
         self.headers = {
             "Accept": "application/json",
-            "Authorization": f"Basic {token}",
             "User-Agent": "shinchoku-anki/0.2",
         }
+        self.profile: dict | None = None
         handlers: list[request.BaseHandler] = [_NoRedirects()]
         if _loopback(urlsplit(self.origin).hostname or ""):
             handlers.append(request.ProxyHandler({}))
         self.opener = request.build_opener(*handlers)
 
-    def _json(self, path: str, data: dict | None = None) -> dict:
+    def _connect(self) -> dict:
+        if self.profile is not None:
+            return self.profile
+        self.headers.pop("Authorization", None)
+        self.private_key = None
+        mode = self._json("/credentials?" + urlencode({"username": self.username}), allow_missing=True)
+        if "salt" not in mode:
+            raise RuntimeError("Shinchoku returned an invalid sign-in mode.")
+        salt = mode.get("salt")
+        if salt is None:
+            credential = self.password
+        else:
+            credential, wrapping = _account_key(self.password, salt)
+        token = base64.b64encode(f"{self.username}:{credential}".encode()).decode("ascii")
+        self.headers["Authorization"] = f"Basic {token}"
+
+        if salt is not None:
+            wrapped = self._json("/credentials/unlock")
+            if wrapped.get("enabled"):
+                self.private_key = _unwrap_key(wrapped, salt, wrapping)
+        profile = self._json("/me")
+        if profile.get("must_change_password"):
+            raise RuntimeError("Finish account setup in the Shinchoku web app first.")
+        if profile.get("private_logs_enabled") and self.private_key is None and salt is None:
+            key = os.environ.get("SHINCHOKU_PRIVATE_KEY", "")
+            if re.fullmatch(r"[0-9a-fA-F]{64}", key):
+                self.private_key = bytes.fromhex(key)
+        if bool(profile.get("private_logs_enabled")) != (self.private_key is not None):
+            raise RuntimeError("Check log encryption in Shinchoku Settings → Data and sync again.")
+        self.profile = profile
+        return profile
+
+    def _json(self, path: str, data: dict | None = None, *, allow_missing: bool = False) -> dict:
         req = request.Request(self.origin + "/api/v1" + path, headers=self.headers)
         if data is not None:
             req.data = json.dumps(data).encode()
@@ -108,6 +166,8 @@ class Client:
                 value = json.load(response)
         except HTTPError as error:
             with error:
+                if error.code == 404 and allow_missing:
+                    return {"salt": None}
                 if 300 <= error.code < 400:
                     message = "The server redirected the request. Enter its final URL in settings."
                 elif error.code == 401:
@@ -128,19 +188,16 @@ class Client:
         return value
 
     def account_id(self) -> str:
-        profile = self._json("/me")
-        if profile.get("must_change_password"):
-            raise RuntimeError("Finish account setup in the Shinchoku web app first.")
-        if profile.get("private_logs_enabled") and self.private_key is None:
-            raise RuntimeError("Set SHINCHOKU_PRIVATE_KEY in Anki's environment to sync private logs.")
-        return _uuid(profile)
+        return _uuid(self._connect())
 
     def add_event(self, payload: dict) -> str:
+        self._connect()
         if self.private_key is not None:
             return _uuid(self._json("/private-logs", _private_record(payload, self.private_key, self.origin)))
         return _uuid(self._json("/logs", payload))
 
     def progress(self) -> dict:
+        self._connect()
         result = self._json("/progress/japanese")
         stage = result.get("stage")
         percentage = result.get("percentage")

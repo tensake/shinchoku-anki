@@ -30,4 +30,4 @@ completed setup.
 
 The add-on also syncs recorded answer time from the decks you configured as Shinchoku study time, grouped by UTC day. Overlapping deck rules count each review once. Anki's recorded answer-time limit applies, and time outside card review is excluded.
 
-For private Shinchoku accounts, start Anki with **SHINCHOKU_PRIVATE_KEY** set to the 64-character encryption key from Shinchoku’s **Private logs** page. The Anki Python environment needs the `cryptography` package for AES-GCM. The add-on never falls back to unencrypted uploads when a key is set. Remove the environment variable and restart Anki before returning to regular uploads.
+When log encryption is enabled in Shinchoku under **Settings → Data**, enter the same account password in the add-on settings. The add-on encrypts new logs before uploading them. Anki's Python environment needs the `cryptography` package for AES-GCM. Encrypted entries are available in Shinchoku after sign-in, and server-side progress reports use readable entries.

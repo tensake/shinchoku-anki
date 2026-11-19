@@ -16,7 +16,7 @@ package.__path__ = [str(Path(__file__).resolve().parents[1])]
 sys.modules[package.__name__] = package
 set_lang("en_US")
 
-from test_addon.lib.client import Client, server_origin
+from test_addon.lib.client import Client, _account_key, server_origin
 from test_addon.lib.progress import collect_snapshot
 from test_addon.lib.sync import Snapshot, synchronize
 
@@ -51,6 +51,19 @@ class SyncTests(unittest.TestCase):
         for url in ("http://learn.example.org", "https://user@learn.example.org", "https://learn.example.org/other"):
             with self.assertRaises(ValueError):
                 server_origin(url)
+
+    def test_password_derivation_matches_miiru(self):
+        credential, wrapping_key = _account_key(
+            "fixture password 日本語", "AAECAwQFBgcICQoLDA0ODw=="
+        )
+        self.assertEqual(
+            credential,
+            "sk1.166af7075aabed68c89ce6fb0ea5bc3f2110a0cfd57ae27b455ec75e885270d8",
+        )
+        self.assertEqual(
+            wrapping_key.hex(),
+            "9b3f1c8998bf0eba6526bea95e0bb9b040f28855a371226e838e9033b628b1b9",
+        )
 
     def test_sync_counts_each_item_once_and_only_sends_changed_grammar(self):
         with TemporaryDirectory() as directory:
