@@ -27,3 +27,7 @@ Run `python -m unittest discover -s tests -v` with Anki's Python libraries insta
 The live-server test uses `SHINCHOKU_E2E_URL`, `SHINCHOKU_E2E_USERNAME` and
 `SHINCHOKU_E2E_PASSWORD` and expects an empty disposable account that has
 completed setup.
+
+The add-on also syncs recorded answer time from the decks you configured as Shinchoku study time, grouped by UTC day. Overlapping deck rules count each review once. Anki's recorded answer-time limit applies, and time outside card review is excluded.
+
+For private Shinchoku accounts, start Anki with **SHINCHOKU_PRIVATE_KEY** set to the 64-character encryption key from Shinchoku’s **Private logs** page. The Anki Python environment needs the `cryptography` package for AES-GCM. The add-on never falls back to unencrypted uploads when a key is set. Remove the environment variable and restart Anki before returning to regular uploads.

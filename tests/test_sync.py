@@ -72,6 +72,22 @@ class SyncTests(unittest.TestCase):
                 [("vocabulary", 12), ("grammar", 25.0), ("vocabulary", 1), ("grammar", 0.0)],
             )
 
+    def test_study_time_sends_only_new_answer_time_for_each_utc_day(self):
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "sync.sqlite3"
+            client = FakeClient()
+            snapshot = Snapshot("profile", "ja", {}, {}, None, {"2026-11-19": 1800000})
+            synchronize(client, db, snapshot)
+            synchronize(client, db, snapshot)
+            snapshot.study_ms["2026-11-19"] = 2700000
+            synchronize(client, db, snapshot)
+            self.assertEqual(
+                [(event["metric"], event["amount"], event["occurred_at"])
+                 for event in client.events.values()],
+                [("study_time", 0.5, "2026-11-19T00:00:00Z"),
+                 ("study_time", 0.25, "2026-11-19T00:00:00Z")],
+            )
+
     def test_retry_keeps_exact_payload_after_server_commits(self):
         with TemporaryDirectory() as directory:
             db = Path(directory) / "sync.sqlite3"
@@ -89,9 +105,16 @@ class SyncTests(unittest.TestCase):
             collection = Collection(str(Path(directory) / "collection.anki2"))
             try:
                 config = self.populate_collection(collection)
+                card_id = collection.find_cards('deck:"Japanese"')[0]
+                collection.db.execute(
+                    "INSERT INTO revlog (id,cid,usn,ease,ivl,lastIvl,factor,time,type) "
+                    "VALUES (1795046400000, ?, 0, 3, 1, 0, 2500, 12400, 0)",
+                    card_id,
+                )
                 snapshot = collect_snapshot(collection, config)
                 self.assertEqual(len(snapshot.items["vocabulary"]), 1)
                 self.assertEqual(snapshot.grammar, 50.0)
+                self.assertEqual(snapshot.study_ms, {"2026-11-19": 12400})
                 self.assertEqual(collect_snapshot(collection, config).collection_id, snapshot.collection_id)
             finally:
                 collection.close()

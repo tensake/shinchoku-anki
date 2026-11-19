@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
@@ -20,6 +20,7 @@ class Snapshot:
     items: dict[str, set[str]]
     baselines: dict[str, int]
     grammar: float | None
+    study_ms: dict[str, int] = field(default_factory=dict)
 
 
 _SCHEMA = """
@@ -34,6 +35,12 @@ CREATE TABLE IF NOT EXISTS seen (
     metric TEXT NOT NULL,
     item TEXT NOT NULL,
     PRIMARY KEY (scope, metric, item)
+);
+CREATE TABLE IF NOT EXISTS study_time (
+    scope TEXT NOT NULL,
+    day TEXT NOT NULL,
+    sent_millionths INTEGER NOT NULL,
+    PRIMARY KEY (scope, day)
 );
 CREATE TABLE IF NOT EXISTS events (
     scope TEXT NOT NULL,
@@ -66,13 +73,13 @@ def synchronize(client: Client, database: Path, snapshot: Snapshot) -> dict:
 def _queue_events(db: sqlite3.Connection, scope: str, snapshot: Snapshot) -> None:
     timestamp = datetime.now(timezone.utc).isoformat()
 
-    def queue(metric: str, amount: int | float, *, baseline: bool = False) -> None:
+    def queue(metric: str, amount: int | float, *, baseline: bool = False, occurred_at: str = timestamp) -> None:
         payload = {
             "metric": metric,
             "amount": amount,
             "source": "anki",
             "language": snapshot.language,
-            "occurred_at": timestamp,
+            "occurred_at": occurred_at,
             "external_id": str(uuid4()),
         }
         if baseline:
@@ -108,3 +115,20 @@ def _queue_events(db: sqlite3.Connection, scope: str, snapshot: Snapshot) -> Non
             ).rowcount
             if changed:
                 queue("grammar", snapshot.grammar)
+
+        for day, milliseconds in sorted(snapshot.study_ms.items()):
+            recorded = db.execute(
+                "SELECT sent_millionths FROM study_time WHERE scope = ? AND day = ?",
+                (scope, day),
+            ).fetchone()
+            previous = recorded[0] if recorded else 0
+            total = (milliseconds * 1_000_000 + 1_800_000) // 3_600_000
+            if total <= previous:
+                continue
+            queue("study_time", (total - previous) / 1_000_000,
+                  occurred_at=f"{day}T00:00:00Z")
+            db.execute(
+                """INSERT INTO study_time (scope, day, sent_millionths) VALUES (?, ?, ?)
+                   ON CONFLICT (scope, day) DO UPDATE SET sent_millionths = excluded.sent_millionths""",
+                (scope, day, total),
+            )

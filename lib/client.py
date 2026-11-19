@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import ipaddress
 import json
+import os
+import re
 from urllib import request
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, urlunsplit
@@ -44,6 +48,27 @@ def server_origin(value: str) -> str:
     return urlunsplit((parts.scheme, parts.netloc, "", "", ""))
 
 
+def _private_record(payload: dict, key: bytes, origin: str) -> dict:
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+    except ImportError:
+        raise RuntimeError("Private uploads need cryptography installed in Anki's Python environment.") from None
+
+    identity = f"anki-private-id-v1\0{origin}\0{payload['external_id']}".encode()
+    external_id = hmac.new(key, identity, hashlib.sha256).hexdigest()
+    nonce = os.urandom(12)
+    data = json.dumps({"kind": "metric", "entry": payload}).encode()
+    ciphertext = AESGCM(key).encrypt(
+        nonce, data, f"shinchoku-private-v1:{external_id}".encode()
+    )
+    return {
+        "version": 1,
+        "external_id": external_id,
+        "nonce": base64.b64encode(nonce).decode("ascii"),
+        "ciphertext": base64.b64encode(ciphertext).decode("ascii"),
+    }
+
+
 class _NoRedirects(request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # Requests carry Basic credentials. Use the exact origin in Settings.
@@ -53,6 +78,11 @@ class _NoRedirects(request.HTTPRedirectHandler):
 class Client:
     def __init__(self, server: dict) -> None:
         self.origin = server_origin(str(server.get("url") or ""))
+        key = os.environ.get("SHINCHOKU_PRIVATE_KEY")
+        if key is not None and re.fullmatch(r"[0-9a-fA-F]{64}", key) is None:
+            raise ValueError("SHINCHOKU_PRIVATE_KEY must contain 64 hex characters.")
+        self.private_key = bytes.fromhex(key) if key is not None else None
+
         username = str(server.get("username") or "").strip()
         password = str(server.get("password") or "")
         if not username or not password or ":" in username:
@@ -101,9 +131,13 @@ class Client:
         profile = self._json("/me")
         if profile.get("must_change_password"):
             raise RuntimeError("Finish account setup in the Shinchoku web app first.")
+        if profile.get("private_logs_enabled") and self.private_key is None:
+            raise RuntimeError("Set SHINCHOKU_PRIVATE_KEY in Anki's environment to sync private logs.")
         return _uuid(profile)
 
     def add_event(self, payload: dict) -> str:
+        if self.private_key is not None:
+            return _uuid(self._json("/private-logs", _private_record(payload, self.private_key, self.origin)))
         return _uuid(self._json("/logs", payload))
 
     def progress(self) -> dict:
