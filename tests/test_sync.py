@@ -1,5 +1,6 @@
 import json
 import os
+import sqlite3
 import sys
 import unittest
 from pathlib import Path
@@ -26,9 +27,17 @@ class FakeClient(Client):
         self.events = {}
         self.attempts = []
         self.disconnect_once = False
+        self.revision = 0
+        self.disconnect_replacement_once = False
 
     def account_id(self):
         return "test-account"
+
+    def learning_data_revision(self):
+        return self.revision
+
+    def has_anki_history(self, language):
+        return any(event["language"] == language for event in self.events.values())
 
     def add_event(self, payload):
         self.attempts.append(payload)
@@ -37,7 +46,16 @@ class FakeClient(Client):
         if self.disconnect_once:
             self.disconnect_once = False
             raise RuntimeError("Connection dropped after the write")
-        return str(len(self.events))
+        return payload["external_id"]
+
+    def replace_events(self, removed, events):
+        for event_id in removed:
+            self.events.pop(event_id, None)
+        ids = [self.add_event(event) for event in events]
+        if self.disconnect_replacement_once:
+            self.disconnect_replacement_once = False
+            raise RuntimeError("Connection dropped after the replacement")
+        return ids
 
     def progress(self):
         return {"percentage": 0.0}
@@ -79,39 +97,49 @@ class SyncTests(unittest.TestCase):
             synchronize(client, db, snapshot)
             events = list(client.events.values())
             self.assertEqual(events[0]["metadata"], {"baseline": True})
-            self.assertNotIn("metadata", events[2])
             self.assertEqual(
                 [(event["metric"], event["amount"]) for event in events],
                 [("vocabulary", 12), ("grammar", 25.0), ("vocabulary", 1), ("grammar", 0.0)],
             )
 
-    def test_learned_days_backfill_new_items_without_replaying_existing_uploads(self):
+    def test_review_history_corrects_existing_vocabulary_and_kanji(self):
         with TemporaryDirectory() as directory:
             db = Path(directory) / "sync.sqlite3"
             client = FakeClient()
-            old = Snapshot("profile", "ja", {"vocabulary": {"sent"}}, {}, None)
+            old = Snapshot(
+                "profile", "ja", {"vocabulary": {"sent", "second"}, "kanji": {"card:7"}},
+                {"vocabulary": 10, "kanji": 2}, None, {"2026-11-17": 1800000},
+            )
             synchronize(client, db, old)
+            # Emulate a journal from before per-item review dates were persisted.
+            with sqlite3.connect(db) as connection:
+                connection.execute("ALTER TABLE seen DROP COLUMN learned_day")
+            study = next(event for event in client.events.values() if event["metric"] == "study_time")
             snapshot = Snapshot(
                 "profile", "ja",
                 {"vocabulary": {"sent", "first", "second"}, "kanji": {"card:7"}},
-                {}, None,
+                old.baselines, None, old.study_ms,
                 learned_days={
-                    "vocabulary": dict.fromkeys(("sent", "first", "second"), "2026-11-18"),
+                    "vocabulary": {"sent": "2026-11-18", "second": "2026-11-19", "first": "2026-11-19"},
                     "kanji": {"card:7": "2026-11-19"},
                 },
             )
-            client.disconnect_once = True
+            client.disconnect_replacement_once = True
             with self.assertRaisesRegex(RuntimeError, "Connection dropped"):
                 synchronize(client, db, snapshot)
             synchronize(client, db, snapshot)
-            self.assertEqual(client.attempts[1], client.attempts[2])
-            events = list(client.events.values())
-            self.assertEqual(len(events), 3)
+            attempts = len(client.attempts)
+            synchronize(client, db, snapshot)
+            self.assertEqual(len(client.attempts), attempts)
+            self.assertEqual(client.events[study["external_id"]], study)
             self.assertEqual(
-                [(event["metric"], event["amount"], event["occurred_at"]) for event in events[1:]],
-                [("vocabulary", 2, "2026-11-18T00:00:00Z"), ("kanji", 1, "2026-11-19T00:00:00Z")],
+                sorted((event["metric"], event["occurred_at"][:10], event["amount"],
+                        event.get("metadata", {}).get("baseline", False))
+                       for event in client.events.values() if event["metric"] != "study_time"),
+                [("kanji", "2026-11-19", 1, False), ("kanji", "2026-11-19", 2, True),
+                 ("vocabulary", "2026-11-18", 1, False), ("vocabulary", "2026-11-18", 10, True),
+                 ("vocabulary", "2026-11-19", 2, False)],
             )
-            self.assertNotIn("metadata", events[1])
 
     def test_study_time_sends_only_new_answer_time_for_each_utc_day(self):
         with TemporaryDirectory() as directory:
@@ -128,6 +156,51 @@ class SyncTests(unittest.TestCase):
                 [("study_time", 0.5, "2026-11-19T00:00:00Z"),
                  ("study_time", 0.25, "2026-11-19T00:00:00Z")],
             )
+
+    def test_data_reset_restores_history_and_retries_without_duplicates(self):
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "sync.sqlite3"
+            client = FakeClient()
+            snapshot = Snapshot(
+                "profile", "ja", {"vocabulary": {"word"}}, {}, 25.0,
+                study_ms={"2026-11-18": 1800000, "2026-11-19": 900000},
+                learned_days={"vocabulary": {"word": "2026-11-18"}},
+            )
+            synchronize(client, db, snapshot)
+            history = dict(client.events)
+
+            client.events.clear()
+            client.revision += 1
+            # A record synced from another collection after the wipe doesn't hide the reset.
+            other = Snapshot("other", "ja", {"kanji": {"card:1"}}, {}, None)
+            synchronize(client, db, other)
+            existing = dict(client.events)
+            client.disconnect_once = True
+            with self.assertRaisesRegex(RuntimeError, "Connection dropped"):
+                synchronize(client, db, snapshot)
+            synchronize(client, db, snapshot)
+            self.assertEqual(client.events, existing | history)
+            attempts = len(client.attempts)
+            synchronize(client, db, snapshot)
+            synchronize(client, db, other)
+            self.assertEqual(len(client.attempts), attempts)
+
+    def test_sync_recovers_a_wipe_on_a_server_without_reset_tracking(self):
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "sync.sqlite3"
+            client = FakeClient()
+            client.revision = None
+            snapshot = Snapshot("profile", "ja", {}, {}, None, {"2026-11-19": 1800000})
+            synchronize(client, db, snapshot)
+            history = dict(client.events)
+            synchronize(client, db, snapshot)
+            self.assertEqual(len(client.attempts), 1)
+
+            client.events.clear()
+            synchronize(client, db, snapshot)
+            synchronize(client, db, snapshot)
+            self.assertEqual(client.events, history)
+            self.assertEqual(len(client.attempts), 2)
 
     def test_retry_keeps_exact_payload_after_server_commits(self):
         with TemporaryDirectory() as directory:

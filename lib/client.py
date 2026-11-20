@@ -106,6 +106,10 @@ class _NoRedirects(request.HTTPRedirectHandler):
         return None
 
 
+class _NotFound(RuntimeError):
+    pass
+
+
 class Client:
     def __init__(self, server: dict) -> None:
         self.origin = server_origin(str(server.get("url") or ""))
@@ -156,18 +160,21 @@ class Client:
         self.profile = profile
         return profile
 
-    def _json(self, path: str, data: dict | None = None, *, allow_missing: bool = False) -> dict:
-        req = request.Request(self.origin + "/api/v1" + path, headers=self.headers)
+    def _request_json(self, path: str, data: dict | None = None, *, allow_missing: bool = False,
+                      method: str | None = None):
+        req = request.Request(self.origin + "/api/v1" + path, headers=self.headers, method=method)
         if data is not None:
             req.data = json.dumps(data).encode()
             req.add_header("Content-Type", "application/json")
         try:
             with self.opener.open(req, timeout=10) as response:
-                value = json.load(response)
+                return {} if response.status == 204 else json.load(response)
         except HTTPError as error:
             with error:
                 if error.code == 404 and allow_missing:
                     return {"salt": None}
+                if error.code == 404:
+                    raise _NotFound("Shinchoku returned HTTP 404.") from None
                 if 300 <= error.code < 400:
                     message = "The server redirected the request. Enter its final URL in settings."
                 elif error.code == 401:
@@ -183,12 +190,34 @@ class Client:
             raise RuntimeError("Could not reach the Shinchoku server.") from error
         except (UnicodeError, ValueError) as error:
             raise RuntimeError("Shinchoku returned invalid JSON.") from error
+
+    def _json(self, path: str, data: dict | None = None, *, allow_missing: bool = False) -> dict:
+        value = self._request_json(path, data, allow_missing=allow_missing)
         if not isinstance(value, dict):
             raise RuntimeError("Shinchoku returned an unexpected response.")
         return value
 
     def account_id(self) -> str:
         return _uuid(self._connect())
+
+    def learning_data_revision(self) -> int | None:
+        revision = self._connect().get("learning_data_revision")
+        if revision is not None and (type(revision) is not int or revision < 0):
+            raise RuntimeError("Shinchoku returned an invalid learning data revision.")
+        return revision
+
+    def has_anki_history(self, language: str) -> bool:
+        query = urlencode({"source": "anki", "language": language, "max": 1})
+        logs = self._json("/logs?" + query).get("logs")
+        if not isinstance(logs, list):
+            raise RuntimeError("Shinchoku returned an invalid log list.")
+        if logs or "private_logs_enabled" not in self._connect():
+            return bool(logs)
+        private = self._request_json("/private-logs?max=1")
+        if not isinstance(private, list):
+            raise RuntimeError("Shinchoku returned an invalid encrypted log list.")
+        # Older servers cannot filter encrypted records by their original source.
+        return bool(private)
 
     def add_event(self, payload: dict) -> str:
         self._connect()
@@ -205,7 +234,22 @@ class Client:
             ]
         else:
             payload["events"] = events
-        result = self._json("/anki/reconcile", payload)
+        try:
+            result = self._json("/anki/reconcile", payload)
+        except _NotFound:
+            # Older servers expose writes and deletes separately. The sync journal
+            # keeps the same upload IDs and retries deletes until they all succeed.
+            ids = [self.add_event(event) for event in events]
+            for event_id in removed:
+                try:
+                    self._request_json(f"/logs/{event_id}", method="DELETE")
+                except _NotFound:
+                    if "private_logs_enabled" in self._connect():
+                        try:
+                            self._request_json(f"/private-logs/{event_id}", method="DELETE")
+                        except _NotFound:
+                            pass
+            return ids
         ids = result.get("ids")
         if not isinstance(ids, list) or len(ids) != len(events):
             raise RuntimeError("Shinchoku did not confirm the updated Anki records.")
