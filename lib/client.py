@@ -196,6 +196,21 @@ class Client:
             return _uuid(self._json("/private-logs", _private_record(payload, self.private_key, self.origin)))
         return _uuid(self._json("/logs", payload))
 
+    def replace_events(self, removed: list[str], events: list[dict]) -> list[str]:
+        self._connect()
+        payload: dict = {"remove": removed}
+        if self.private_key is not None:
+            payload["encrypted"] = [
+                _private_record(event, self.private_key, self.origin) for event in events
+            ]
+        else:
+            payload["events"] = events
+        result = self._json("/anki/reconcile", payload)
+        ids = result.get("ids")
+        if not isinstance(ids, list) or len(ids) != len(events):
+            raise RuntimeError("Shinchoku did not confirm the updated Anki records.")
+        return [_uuid({"id": event_id}) for event_id in ids]
+
     def progress(self) -> dict:
         self._connect()
         result = self._json("/progress/japanese")

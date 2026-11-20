@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 import hashlib
+import json
 import re
 import time
 from typing import Any
@@ -85,36 +86,54 @@ def _note_value(note, field: str) -> str:
     return " ".join(value.split())
 
 
-def _deck_items(col, entry: dict[str, Any]) -> tuple[set[str], set[int], set[int]]:
-    """Return additive item IDs or the eligible and studied card IDs for grammar."""
-    counting = entry.get("counting") or DEFAULT_COUNTING
+def _learned_items(col, entry: dict[str, Any]) -> dict[str, str | None]:
+    """Date each matching item by its earliest recorded answer among matching cards."""
     query = _combine_query(entry, _expression_filter(entry))
-
-    if counting == COUNTING_PERCENT_COMPLETED:
-        return set(), set(col.find_cards(query)), set(col.find_cards(f"{query} -is:new"))
-    if counting == COUNTING_CARDS:
-        return {f"card:{card_id}" for card_id in col.find_cards(query)}, set(), set()
-
-    note_ids = col.find_notes(query)
+    cards = sorted(set(col.find_cards(query)))
+    by_card = (entry.get("counting") or DEFAULT_COUNTING) == COUNTING_CARDS
     field = str(entry.get("field") or "").strip()
-    if not field:
-        return {f"note:{note_id}" for note_id in note_ids}, set(), set()
+    items: dict[str, str | None] = {}
+    note_items: dict[int, str] = {}
+    for start in range(0, len(cards), 900):
+        batch = cards[start:start + 900]
+        marks = ",".join("?" for _ in batch)
+        rows = col.db.all(
+            f"""SELECT c.id, c.nid, c.type, date(min(r.id) / 1000, 'unixepoch')
+                FROM cards c LEFT JOIN revlog r ON r.cid = c.id
+                  AND r.ease BETWEEN 1 AND 4 AND r.type IN (0, 1, 2, 3)
+                WHERE c.id IN ({marks}) GROUP BY c.id""",
+            *batch,
+        )
+        for card_id, note_id, card_type, day in rows:
+            if day is None and card_type == 0:
+                continue
+            if by_card:
+                item = f"card:{card_id}"
+            elif note_id in note_items:
+                item = note_items[note_id]
+            else:
+                value = _note_value(col.get_note(note_id), field).casefold() if field else ""
+                if field:
+                    item = f"field:{hashlib.sha256(value.encode()).hexdigest()}" if value else ""
+                else:
+                    item = f"note:{note_id}"
+                note_items[note_id] = item
+            if item and (item not in items or (day and (items[item] is None or day < items[item]))):
+                items[item] = day
+    return items
 
-    items = set()
-    for note_id in note_ids:
-        value = _note_value(col.get_note(note_id), field).casefold()
-        if value:
-            digest = hashlib.sha256(value.encode()).hexdigest()
-            items.add(f"field:{digest}")
-    return items, set(), set()
+
+def _grammar_cards(col, entry: dict[str, Any]) -> tuple[set[int], set[int]]:
+    query = _combine_query(entry, _expression_filter(entry))
+    return set(col.find_cards(query)), set(col.find_cards(f"{query} -is:new"))
 
 
 def count_deck(col, entry: dict[str, Any]) -> tuple[float, int | None]:
     """Return a deck's displayed value and, for percentages, its card total."""
-    items, eligible, studied = _deck_items(col, entry)
     if entry.get("counting") == COUNTING_PERCENT_COMPLETED:
+        eligible, studied = _grammar_cards(col, entry)
         return (len(studied) / len(eligible) * 100 if eligible else 0.0), len(eligible)
-    return len(items), None
+    return len(_learned_items(col, entry)), None
 
 
 def count_deck_safe(col, entry: dict[str, Any]) -> tuple[float, int | None] | None:
@@ -160,6 +179,8 @@ def collect_snapshot(col, config: dict[str, Any]) -> Snapshot:
     items: dict[str, set[str]] = {
         metric: set() for metric, amount in starting_counts.items() if amount
     }
+    learned_days: dict[str, dict[str, str]] = {}
+    rules: dict[str, list[tuple[str, str, str]]] = {}
     eligible: set[int] = set()
     studied: set[int] = set()
     grammar_configured = False
@@ -180,13 +201,23 @@ def collect_snapshot(col, config: dict[str, Any]) -> Snapshot:
                 f"Check the category and counting mode for {deck!r}. "
                 "Grammar uses deck completion."
             )
-        deck_items, deck_eligible, deck_studied = _deck_items(col, entry)
         if percentage:
+            deck_eligible, deck_studied = _grammar_cards(col, entry)
             grammar_configured = True
             eligible.update(deck_eligible)
             studied.update(deck_studied)
         else:
-            items.setdefault(category, set()).update(deck_items)
+            rules.setdefault(category, []).append((
+                _combine_query(entry, _expression_filter(entry)),
+                counting,
+                str(entry.get("field") or "").strip(),
+            ))
+            learned = _learned_items(col, entry)
+            items.setdefault(category, set()).update(learned)
+            dates = learned_days.setdefault(category, {})
+            for item, day in learned.items():
+                if day and (item not in dates or day < dates[item]):
+                    dates[item] = day
 
     grammar = None
     if grammar_configured:
@@ -195,7 +226,8 @@ def collect_snapshot(col, config: dict[str, Any]) -> Snapshot:
         grammar = float(min(100, baseline))
     return Snapshot(
         source_id, normalize_language(config["server"]["language"]), items, starting_counts, grammar,
-        _study_time(col, config["decks"]),
+        _study_time(col, config["decks"]), learned_days,
+        {key: json.dumps(sorted(set(values))) for key, values in rules.items()},
     )
 
 
