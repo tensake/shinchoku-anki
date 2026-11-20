@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS seen (
     scope TEXT NOT NULL,
     metric TEXT NOT NULL,
     item TEXT NOT NULL,
+    learned_day TEXT,
     PRIMARY KEY (scope, metric, item)
 );
 CREATE TABLE IF NOT EXISTS study_time (
@@ -61,6 +62,10 @@ CREATE TABLE IF NOT EXISTS replacements (
     removed TEXT NOT NULL,
     queued TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS learning_data_revisions (
+    scope TEXT PRIMARY KEY,
+    revision INTEGER NOT NULL
+);
 CREATE INDEX IF NOT EXISTS pending_events ON events (scope) WHERE server_id IS NULL;
 """
 
@@ -71,10 +76,41 @@ def synchronize(client: Client, database: Path, snapshot: Snapshot) -> dict:
     database.parent.mkdir(parents=True, exist_ok=True)
     with closing(sqlite3.connect(database, timeout=30)) as db:
         db.executescript(_SCHEMA)
+        with db:
+            db.execute("BEGIN IMMEDIATE")
+            if not any(column[1] == "learned_day" for column in db.execute("PRAGMA table_info(seen)")):
+                db.execute("ALTER TABLE seen ADD COLUMN learned_day TEXT")
+        _recover_deleted_history(db, scope, client, snapshot.language)
         _flush(db, scope, client)
         _queue_events(db, scope, snapshot)
         _flush(db, scope, client)
     return client.progress()
+
+
+def _recover_deleted_history(db: sqlite3.Connection, scope: str, client: Client, language: str) -> None:
+    revision = client.learning_data_revision()
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        known = db.execute(
+            "SELECT revision FROM learning_data_revisions WHERE scope = ?", (scope,)
+        ).fetchone()
+        if known is not None and (revision is None or revision <= known[0]):
+            return
+
+        reset = revision is not None and revision > (known[0] if known else 0)
+        if not reset and db.execute(
+            "SELECT 1 FROM events WHERE scope = ? AND server_id IS NOT NULL LIMIT 1", (scope,)
+        ).fetchone():
+            # A wipe on a server without reset tracking can leave only the local history.
+            reset = not client.has_anki_history(language)
+        if reset:
+            db.execute("UPDATE events SET server_id = NULL WHERE scope = ?", (scope,))
+        if revision is not None:
+            db.execute(
+                """INSERT INTO learning_data_revisions (scope, revision) VALUES (?, ?)
+                   ON CONFLICT (scope) DO UPDATE SET revision = excluded.revision""",
+                (scope, revision),
+            )
 
 
 def _flush(db: sqlite3.Connection, scope: str, client: Client) -> None:
@@ -142,62 +178,78 @@ def _queue_events(db: sqlite3.Connection, scope: str, snapshot: Snapshot) -> Non
         if db.execute("SELECT 1 FROM replacements WHERE scope = ?", (scope,)).fetchone():
             return
         metrics = dict(snapshot.items)
-        if snapshot.deck_rules is not None:
-            for (key,) in db.execute("SELECT DISTINCT metric FROM seen WHERE scope = ?", (scope,)):
-                metrics.setdefault(key, set())
+        for (key,) in db.execute("SELECT metric FROM metrics WHERE scope = ? AND metric != 'grammar'", (scope,)):
+            metrics.setdefault(key, set())
         replaced: list[str] = []
         queued: list[int] = []
         for metric, items in metrics.items():
             initialized = db.execute(
                 "INSERT OR IGNORE INTO metrics (scope, metric) VALUES (?, ?)", (scope, metric)
             ).rowcount == 1
-            days = snapshot.learned_days.get(metric, {})
-            baseline = snapshot.baselines.get(metric, 0) if initialized else 0
-            replacing = False
+            seen_count = db.execute(
+                "SELECT count(*) FROM seen WHERE scope = ? AND metric = ?", (scope, metric)
+            ).fetchone()[0]
+            old = db.execute(
+                """SELECT rowid, server_id, payload FROM events
+                   WHERE scope = ? AND json_extract(payload, '$.metric') = ?""",
+                (scope, metric),
+            ).fetchall()
+            if any(server_id is None for _, server_id, _ in old):
+                continue  # Finish uploading an earlier batch before reconciling it.
+
+            sent: Counter[tuple[str, bool]] = Counter()
+            for _, _, raw in old:
+                payload = json.loads(raw)
+                key = (payload["occurred_at"][:10], bool(payload.get("metadata", {}).get("baseline")))
+                sent[key] += payload["amount"]
+            baseline = snapshot.baselines.get(metric, 0) if initialized else max(0, sent.total() - seen_count)
+
             fingerprint = snapshot.deck_rules.get(metric, "") if snapshot.deck_rules is not None else None
             stored = db.execute(
                 "SELECT fingerprint FROM deck_rules WHERE scope = ? AND metric = ?", (scope, metric)
             ).fetchone()
             changed = fingerprint is not None and (not stored or stored[0] != fingerprint)
-            if changed and not initialized:
-                seen = {row[0] for row in db.execute(
-                    "SELECT item FROM seen WHERE scope = ? AND metric = ?", (scope, metric)
-                )}
-                if seen - items:
-                    old = db.execute(
-                        """SELECT rowid, server_id, payload FROM events
-                           WHERE scope = ? AND json_extract(payload, '$.metric') = ?""",
-                        (scope, metric),
-                    ).fetchall()
-                    if any(server_id is None for _, server_id, _ in old):
-                        continue  # Finish uploading an earlier batch before reconciling it.
-                    baseline = max(0, sum(json.loads(payload)["amount"] for _, _, payload in old) - len(seen))
-                    db.executemany("DELETE FROM events WHERE rowid = ?", ((row,) for row, _, _ in old))
-                    db.execute("DELETE FROM seen WHERE scope = ? AND metric = ?", (scope, metric))
-                    replaced.extend(server_id for _, server_id, _ in old)
-                    replacing = True
-
             if changed:
+                db.executemany(
+                    "DELETE FROM seen WHERE scope = ? AND metric = ? AND item = ?",
+                    ((scope, metric, item) for (item,) in db.execute(
+                        "SELECT item FROM seen WHERE scope = ? AND metric = ?", (scope, metric)
+                    ).fetchall() if item not in items),
+                )
                 db.execute(
                     """INSERT INTO deck_rules (scope, metric, fingerprint) VALUES (?, ?, ?)
                        ON CONFLICT (scope, metric) DO UPDATE SET fingerprint = excluded.fingerprint""",
                     (scope, metric, fingerprint),
                 )
-            by_day: Counter[str | None] = Counter()
-            for item in items:
-                inserted = db.execute(
-                    "INSERT OR IGNORE INTO seen (scope, metric, item) VALUES (?, ?, ?)",
-                    (scope, metric, item),
-                ).rowcount
-                if inserted:
-                    by_day[days.get(item)] += 1
-            undated = by_day.pop(None, 0) + baseline
+            days = snapshot.learned_days.get(metric, {})
+            db.executemany(
+                """INSERT INTO seen (scope, metric, item, learned_day) VALUES (?, ?, ?, ?)
+                   ON CONFLICT (scope, metric, item) DO UPDATE SET learned_day = excluded.learned_day
+                   WHERE excluded.learned_day IS NOT NULL AND seen.learned_day IS NOT excluded.learned_day""",
+                ((scope, metric, item, days.get(item)) for item in items),
+            )
+            by_day = dict(db.execute(
+                """SELECT learned_day, count(*) FROM seen WHERE scope = ? AND metric = ?
+                   GROUP BY learned_day""",
+                (scope, metric),
+            ))
+            undated = by_day.pop(None, 0)
+            earliest = min(by_day, default=None) or min(snapshot.study_ms, default=None)
+            if earliest is None:
+                earliest = min((day for day, _ in sent), default=timestamp[:10])
+            desired = Counter({(day, False): amount for day, amount in by_day.items()})
+            if baseline or undated:
+                desired[earliest, True] = baseline + undated
+
+            # Keep existing event IDs when all changes can be represented as additions.
+            replacing = bool(sent - desired)
+            if replacing:
+                db.executemany("DELETE FROM events WHERE rowid = ?", ((row,) for row, _, _ in old))
+                replaced.extend(server_id for _, server_id, _ in old)
             writes = [
-                queue(metric, amount, occurred_at=f"{day}T00:00:00Z")
-                for day, amount in sorted(by_day.items())
+                queue(metric, amount, baseline=opening, occurred_at=f"{day}T00:00:00Z")
+                for (day, opening), amount in sorted((desired if replacing else desired - sent).items())
             ]
-            if undated:
-                writes.append(queue(metric, undated, baseline=initialized or replacing))
             if replacing:
                 queued.extend(writes)
         if replaced:
