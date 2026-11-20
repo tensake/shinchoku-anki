@@ -85,6 +85,34 @@ class SyncTests(unittest.TestCase):
                 [("vocabulary", 12), ("grammar", 25.0), ("vocabulary", 1), ("grammar", 0.0)],
             )
 
+    def test_learned_days_backfill_new_items_without_replaying_existing_uploads(self):
+        with TemporaryDirectory() as directory:
+            db = Path(directory) / "sync.sqlite3"
+            client = FakeClient()
+            old = Snapshot("profile", "ja", {"vocabulary": {"sent"}}, {}, None)
+            synchronize(client, db, old)
+            snapshot = Snapshot(
+                "profile", "ja",
+                {"vocabulary": {"sent", "first", "second"}, "kanji": {"card:7"}},
+                {}, None,
+                learned_days={
+                    "vocabulary": dict.fromkeys(("sent", "first", "second"), "2026-11-18"),
+                    "kanji": {"card:7": "2026-11-19"},
+                },
+            )
+            client.disconnect_once = True
+            with self.assertRaisesRegex(RuntimeError, "Connection dropped"):
+                synchronize(client, db, snapshot)
+            synchronize(client, db, snapshot)
+            self.assertEqual(client.attempts[1], client.attempts[2])
+            events = list(client.events.values())
+            self.assertEqual(len(events), 3)
+            self.assertEqual(
+                [(event["metric"], event["amount"], event["occurred_at"]) for event in events[1:]],
+                [("vocabulary", 2, "2026-11-18T00:00:00Z"), ("kanji", 1, "2026-11-19T00:00:00Z")],
+            )
+            self.assertNotIn("metadata", events[1])
+
     def test_study_time_sends_only_new_answer_time_for_each_utc_day(self):
         with TemporaryDirectory() as directory:
             db = Path(directory) / "sync.sqlite3"
@@ -118,16 +146,17 @@ class SyncTests(unittest.TestCase):
             collection = Collection(str(Path(directory) / "collection.anki2"))
             try:
                 config = self.populate_collection(collection)
-                card_id = collection.find_cards('deck:"Japanese"')[0]
-                collection.db.execute(
+                card_id, duplicate = collection.find_cards('deck:"Japanese"')
+                collection.db.executemany(
                     "INSERT INTO revlog (id,cid,usn,ease,ivl,lastIvl,factor,time,type) "
-                    "VALUES (1795046400000, ?, 0, 3, 1, 0, 2500, 12400, 0)",
-                    card_id,
+                    "VALUES (?, ?, 0, 3, 1, 0, 12400, 12400, 0)",
+                    [(1795046400000, card_id), (1794960000000, duplicate)],
                 )
                 snapshot = collect_snapshot(collection, config)
                 self.assertEqual(len(snapshot.items["vocabulary"]), 1)
                 self.assertEqual(snapshot.grammar, 50.0)
-                self.assertEqual(snapshot.study_ms, {"2026-11-19": 12400})
+                self.assertEqual(snapshot.study_ms, {"2026-11-18": 12400, "2026-11-19": 12400})
+                self.assertEqual(list(snapshot.learned_days["vocabulary"].values()), ["2026-11-18"])
                 self.assertEqual(collect_snapshot(collection, config).collection_id, snapshot.collection_id)
             finally:
                 collection.close()
@@ -165,6 +194,12 @@ class SyncTests(unittest.TestCase):
             collection = Collection(str(Path(directory) / "collection.anki2"))
             try:
                 config = self.populate_collection(collection)
+                card_id = collection.find_cards('deck:"Japanese" is:review')[0]
+                collection.db.execute(
+                    "INSERT INTO revlog (id,cid,usn,ease,ivl,lastIvl,factor,time,type) "
+                    "VALUES (1795046400000, ?, 0, 3, 1, 0, 2500, 3600, 0)",
+                    card_id,
+                )
                 snapshot = collect_snapshot(collection, config)
                 db = Path(directory) / "sync.sqlite3"
                 first = synchronize(client, db, snapshot)
@@ -173,12 +208,25 @@ class SyncTests(unittest.TestCase):
                 logs = client._json("/logs?" + urlencode({"source":"anki", "language":"ja"}))["logs"]
                 self.assertEqual(
                     sorted((event["metric"], event["amount"]) for event in logs),
-                    [("grammar", 50.0), ("vocabulary", 1)],
+                    [("grammar", 50.0), ("study_time", 0.001), ("vocabulary", 1)],
                     json.dumps(logs),
                 )
                 self.assertTrue(all(event["id"] and event["external_id"] for event in logs))
                 vocab = next(event for event in logs if event["metric"] == "vocabulary")
-                self.assertEqual(vocab["metadata"], {"baseline": True})
+                self.assertEqual(vocab["occurred_at"][:10], "2026-11-19")
+                self.assertFalse(vocab["metadata"].get("baseline"))
+                daily = client._json("/metrics/daily?" + urlencode({
+                    "metric": "vocabulary", "language": "ja", "from": "2026-11-18", "to": "2026-11-21",
+                }))
+                self.assertEqual([point["value"] for point in daily["points"]], [0, 1, 0])
+                for rule in config["decks"]:
+                    if rule.get("category") == "vocabulary":
+                        rule["expression"] = "-is:review"
+                after = synchronize(client, db, collect_snapshot(collection, config))
+                self.assertEqual(after["percentage"], 3.5)
+                self.assertEqual(synchronize(client, db, collect_snapshot(collection, config)), after)
+                logs = client._json("/logs?" + urlencode({"source":"anki", "language":"ja"}))["logs"]
+                self.assertEqual(sorted(event["metric"] for event in logs), ["grammar", "study_time"])
             finally:
                 collection.close()
 
