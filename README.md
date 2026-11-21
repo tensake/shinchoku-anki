@@ -31,3 +31,16 @@ completed setup.
 The add-on also syncs recorded answer time from the decks you configured as Shinchoku study time, grouped by UTC day. Overlapping deck rules count each review once. Anki's recorded answer-time limit applies, and time outside card review is excluded.
 
 When log encryption is enabled in Shinchoku under **Settings → Data**, enter the same account password in the add-on settings. The add-on encrypts new logs before uploading them. Anki's Python environment needs the `cryptography` package for AES-GCM. Encrypted entries are available in Shinchoku after sign-in, and server-side progress reports use readable entries.
+
+
+### Shinchoku kanji grid
+
+A server with kanji-grid support receives a current maturity snapshot during
+Japanese syncs. Shinchoku uses the longest Anki review interval observed for
+each kanji across your configured vocabulary and kanji decks. Cards in learning
+or relearning count as less than one day, and new cards do not contribute.
+Each rule reads its selected field, or the note's first field if no field is
+selected. Use rules and fields that contain the written word or kanji.
+Only the characters and their best intervals are uploaded. Sync skips this
+snapshot while the account uses private logs. Older servers still receive the
+regular learning entries.

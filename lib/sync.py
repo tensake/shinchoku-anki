@@ -24,6 +24,7 @@ class Snapshot:
     study_ms: dict[str, int] = field(default_factory=dict)
     learned_days: dict[str, dict[str, str]] = field(default_factory=dict)
     deck_rules: dict[str, str] | None = None
+    kanji_intervals: dict[str, int] | None = None
 
 
 _SCHEMA = """
@@ -84,6 +85,8 @@ def synchronize(client: Client, database: Path, snapshot: Snapshot) -> dict:
         _flush(db, scope, client)
         _queue_events(db, scope, snapshot)
         _flush(db, scope, client)
+        if snapshot.kanji_intervals is not None:
+            client.replace_kanji_maturity(snapshot.collection_id, snapshot.language, snapshot.kanji_intervals)
     return client.progress()
 
 

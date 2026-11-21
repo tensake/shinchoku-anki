@@ -3,10 +3,13 @@ import os
 import sqlite3
 import sys
 import unittest
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType
 from urllib.parse import urlencode
+from urllib.request import Request
+from zipfile import ZipFile
 
 from anki.collection import Collection
 from anki.lang import set_lang
@@ -28,6 +31,7 @@ class FakeClient(Client):
         self.attempts = []
         self.disconnect_once = False
         self.revision = 0
+        self.maturity = {}
         self.disconnect_replacement_once = False
 
     def account_id(self):
@@ -35,6 +39,9 @@ class FakeClient(Client):
 
     def learning_data_revision(self):
         return self.revision
+
+    def replace_kanji_maturity(self, collection_id, language, intervals):
+        self.maturity[(collection_id, language)] = intervals.copy()
 
     def has_anki_history(self, language):
         return any(event["language"] == language for event in self.events.values())
@@ -234,6 +241,47 @@ class SyncTests(unittest.TestCase):
             finally:
                 collection.close()
 
+    def test_kanji_maturity_uses_best_current_interval_from_both_decks(self):
+        with TemporaryDirectory() as directory:
+            collection = Collection(str(Path(directory) / "collection.anki2"))
+            try:
+                vocabulary = collection.decks.id("Vocabulary")
+                kanji = collection.decks.id("Kanji")
+                notetype = collection.models.by_name("Basic")
+                for deck, front, back, card_type, interval in (
+                    (vocabulary, "<b>日本</b>", "説明", 2, 45),
+                    (vocabulary, "木", "tree", 1, 0),
+                    (vocabulary, "新", "new", 0, 0),
+                    (kanji, "prompt", "日", 2, 10),
+                    (kanji, "prompt", "鬱", 2, 90),
+                ):
+                    note = collection.new_note(notetype)
+                    note["Front"] = front
+                    note["Back"] = back
+                    collection.add_note(note, deck)
+                    card = note.cards()[0]
+                    card.type = card.queue = card_type
+                    card.ivl = interval
+                    collection.update_card(card)
+                config = {
+                    "server": {"language": "ja"},
+                    "decks": [
+                        {"deck": "Vocabulary", "category": "vocabulary", "counting": "cards"},
+                        {"deck": "Kanji", "category": "kanji", "counting": "cards", "field": "Back"},
+                    ],
+                }
+                snapshot = collect_snapshot(collection, config)
+                self.assertEqual(snapshot.kanji_intervals, {"日": 45, "本": 45, "木": 0, "鬱": 90})
+                client = FakeClient()
+                db = Path(directory) / "sync.sqlite3"
+                synchronize(client, db, snapshot)
+                self.assertEqual(client.maturity[(snapshot.collection_id, "ja")], snapshot.kanji_intervals)
+                config["decks"] = []
+                synchronize(client, db, collect_snapshot(collection, config))
+                self.assertEqual(client.maturity[(snapshot.collection_id, "ja")], {})
+            finally:
+                collection.close()
+
     @staticmethod
     def populate_collection(collection):
         deck_id = collection.decks.id("Japanese")
@@ -268,6 +316,12 @@ class SyncTests(unittest.TestCase):
             try:
                 config = self.populate_collection(collection)
                 card_id = collection.find_cards('deck:"Japanese" is:review')[0]
+                card = collection.get_card(card_id)
+                card.ivl = 42
+                collection.update_card(card)
+                note = collection.get_note(card.nid)
+                note["Front"] = "<b>日本</b>"
+                collection.update_note(note)
                 collection.db.execute(
                     "INSERT INTO revlog (id,cid,usn,ease,ivl,lastIvl,factor,time,type) "
                     "VALUES (1795046400000, ?, 0, 3, 1, 0, 2500, 3600, 0)",
@@ -278,6 +332,15 @@ class SyncTests(unittest.TestCase):
                 first = synchronize(client, db, snapshot)
                 self.assertEqual(first["percentage"], 3.51)
                 self.assertEqual(synchronize(client, db, snapshot), first)
+                def exported_intervals():
+                    request = Request(client.origin + "/api/v1/me/export", headers=client.headers)
+                    with client.opener.open(request, timeout=10) as response:
+                        with ZipFile(BytesIO(response.read())) as archive:
+                            snapshots = json.loads(archive.read("kanji-maturity.json"))
+                            return next(row["intervals"] for row in snapshots
+                                        if row["collection_id"] == snapshot.collection_id)
+
+                self.assertEqual(exported_intervals(), {"日": 42, "本": 42})
                 logs = client._json("/logs?" + urlencode({"source":"anki", "language":"ja"}))["logs"]
                 self.assertEqual(
                     sorted((event["metric"], event["amount"]) for event in logs),
@@ -297,6 +360,7 @@ class SyncTests(unittest.TestCase):
                         rule["expression"] = "-is:review"
                 after = synchronize(client, db, collect_snapshot(collection, config))
                 self.assertEqual(after["percentage"], 3.5)
+                self.assertEqual(exported_intervals(), {})
                 self.assertEqual(synchronize(client, db, collect_snapshot(collection, config)), after)
                 logs = client._json("/logs?" + urlencode({"source":"anki", "language":"ja"}))["logs"]
                 self.assertEqual(sorted(event["metric"] for event in logs), ["grammar", "study_time"])

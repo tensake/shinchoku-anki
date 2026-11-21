@@ -62,6 +62,7 @@ class DeckDialog(QDialog):
         self.notetype_combo = QComboBox()
         self.field_combo = QComboBox()
         self.field_combo.setEditable(True)
+        self.field_combo.setToolTip("Choose the written word or kanji field for the Shinchoku kanji grid.")
         self._update_counting_choices(self._entry.get("counting", DEFAULT_COUNTING))
 
         # Expression
@@ -220,7 +221,7 @@ class DeckDialog(QDialog):
         return str(self.counting_combo.currentData() or DEFAULT_COUNTING)
 
     def _update_mode_state(self) -> None:
-        self.field_combo.setEnabled(self._counting() in FIELD_COUNTING)
+        self.field_combo.setEnabled(self.category_combo.currentData() != "grammar")
 
     def entry(self) -> dict[str, Any]:
         return {

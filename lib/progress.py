@@ -86,7 +86,19 @@ def _note_value(note, field: str) -> str:
     return " ".join(value.split())
 
 
-def _learned_items(col, entry: dict[str, Any]) -> dict[str, str | None]:
+def _is_kanji(character: str) -> bool:
+    code = ord(character)
+    return (
+        0x3400 <= code <= 0x4DBF or 0x4E00 <= code <= 0x9FFF
+        or 0xF900 <= code <= 0xFAFF or 0x20000 <= code <= 0x2A6DF
+        or 0x2A700 <= code <= 0x2EE5F or 0x2F800 <= code <= 0x2FA1F
+        or 0x30000 <= code <= 0x3347F
+    )
+
+
+def _learned_items(
+    col, entry: dict[str, Any], kanji_intervals: dict[str, int] | None = None,
+) -> dict[str, str | None]:
     """Date each matching item by its earliest recorded answer among matching cards."""
     query = _combine_query(entry, _expression_filter(entry))
     cards = sorted(set(col.find_cards(query)))
@@ -94,17 +106,26 @@ def _learned_items(col, entry: dict[str, Any]) -> dict[str, str | None]:
     field = str(entry.get("field") or "").strip()
     items: dict[str, str | None] = {}
     note_items: dict[int, str] = {}
+    note_kanji: dict[int, set[str]] = {}
     for start in range(0, len(cards), 900):
         batch = cards[start:start + 900]
         marks = ",".join("?" for _ in batch)
         rows = col.db.all(
-            f"""SELECT c.id, c.nid, c.type, date(min(r.id) / 1000, 'unixepoch')
+            f"""SELECT c.id, c.nid, c.type, c.ivl, date(min(r.id) / 1000, 'unixepoch')
                 FROM cards c LEFT JOIN revlog r ON r.cid = c.id
                   AND r.ease BETWEEN 1 AND 4 AND r.type IN (0, 1, 2, 3)
                 WHERE c.id IN ({marks}) GROUP BY c.id""",
             *batch,
         )
-        for card_id, note_id, card_type, day in rows:
+        for card_id, note_id, card_type, interval, day in rows:
+            if kanji_intervals is not None and card_type != 0:
+                if note_id not in note_kanji:
+                    note = col.get_note(note_id)
+                    text = _note_value(note, field) if field else strip_html(note.fields[0])
+                    note_kanji[note_id] = {character for character in text if _is_kanji(character)}
+                days = max(1, interval) if card_type == 2 else 0
+                for character in note_kanji[note_id]:
+                    kanji_intervals[character] = max(days, kanji_intervals.get(character, 0))
             if day is None and card_type == 0:
                 continue
             if by_card:
@@ -184,6 +205,8 @@ def collect_snapshot(col, config: dict[str, Any]) -> Snapshot:
     eligible: set[int] = set()
     studied: set[int] = set()
     grammar_configured = False
+    language = normalize_language(config["server"]["language"])
+    kanji_intervals: dict[str, int] | None = {} if language.split("-")[0] == "ja" else None
 
     for entry in config["decks"]:
         deck = entry["deck"]
@@ -212,7 +235,7 @@ def collect_snapshot(col, config: dict[str, Any]) -> Snapshot:
                 counting,
                 str(entry.get("field") or "").strip(),
             ))
-            learned = _learned_items(col, entry)
+            learned = _learned_items(col, entry, kanji_intervals)
             items.setdefault(category, set()).update(learned)
             dates = learned_days.setdefault(category, {})
             for item, day in learned.items():
@@ -225,9 +248,10 @@ def collect_snapshot(col, config: dict[str, Any]) -> Snapshot:
     elif (baseline := as_int(baselines.get("grammar"))) > 0:
         grammar = float(min(100, baseline))
     return Snapshot(
-        source_id, normalize_language(config["server"]["language"]), items, starting_counts, grammar,
+        source_id, language, items, starting_counts, grammar,
         _study_time(col, config["decks"]), learned_days,
         {key: json.dumps(sorted(set(values))) for key, values in rules.items()},
+        kanji_intervals,
     )
 
 

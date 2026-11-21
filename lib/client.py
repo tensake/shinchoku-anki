@@ -206,6 +206,21 @@ class Client:
             raise RuntimeError("Shinchoku returned an invalid learning data revision.")
         return revision
 
+    def replace_kanji_maturity(self, collection_id: str, language: str, intervals: dict[str, int]) -> None:
+        revision = self.learning_data_revision()
+        if self.private_key is not None or revision is None:
+            return
+        try:
+            self._request_json("/anki/kanji-maturity", {
+                "collection_id": collection_id,
+                "language": language,
+                "revision": revision,
+                "intervals": intervals,
+            })
+        except _NotFound:
+            # Older servers can still receive the regular learning entries.
+            pass
+
     def has_anki_history(self, language: str) -> bool:
         query = urlencode({"source": "anki", "language": language, "max": 1})
         logs = self._json("/logs?" + query).get("logs")
