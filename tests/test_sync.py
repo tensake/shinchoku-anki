@@ -248,12 +248,12 @@ class SyncTests(unittest.TestCase):
                 vocabulary = collection.decks.id("Vocabulary")
                 kanji = collection.decks.id("Kanji")
                 notetype = collection.models.by_name("Basic")
-                for deck, front, back, card_type, interval in (
-                    (vocabulary, "<b>日本</b>", "説明", 2, 45),
-                    (vocabulary, "木", "tree", 1, 0),
-                    (vocabulary, "新", "new", 0, 0),
-                    (kanji, "prompt", "日", 2, 10),
-                    (kanji, "prompt", "鬱", 2, 90),
+                for deck, front, back, card_type, interval, rev_ms in (
+                    (vocabulary, "<b>日本</b>", "説明", 2, 45, 1795046400000),
+                    (vocabulary, "木", "tree", 1, 0, 1795132800000),
+                    (vocabulary, "新", "new", 0, 0, None),
+                    (kanji, "prompt", "日", 2, 10, 1794960000000),
+                    (kanji, "prompt", "鬱", 2, 90, 1794873600000),
                 ):
                     note = collection.new_note(notetype)
                     note["Front"] = front
@@ -263,6 +263,13 @@ class SyncTests(unittest.TestCase):
                     card.type = card.queue = card_type
                     card.ivl = interval
                     collection.update_card(card)
+                    if rev_ms is not None:
+                        collection.db.execute(
+                            "INSERT INTO revlog (id,cid,usn,ease,ivl,lastIvl,factor,time,type) "
+                            "VALUES (?, ?, 0, 3, 1, 0, 2500, 1000, 0)",
+                            rev_ms,
+                            card.id,
+                        )
                 config = {
                     "server": {"language": "ja"},
                     "decks": [
@@ -272,13 +279,83 @@ class SyncTests(unittest.TestCase):
                 }
                 snapshot = collect_snapshot(collection, config)
                 self.assertEqual(snapshot.kanji_intervals, {"日": 45, "本": 45, "木": 0, "鬱": 90})
+                self.assertEqual(snapshot.items["kanji"], {"日", "本", "木", "鬱"})
+                self.assertEqual(
+                    snapshot.learned_days["kanji"],
+                    {"鬱": "2026-11-17", "日": "2026-11-18", "本": "2026-11-19", "木": "2026-11-20"},
+                )
                 client = FakeClient()
                 db = Path(directory) / "sync.sqlite3"
                 synchronize(client, db, snapshot)
                 self.assertEqual(client.maturity[(snapshot.collection_id, "ja")], snapshot.kanji_intervals)
+                kanji_events = sorted(
+                    (event["occurred_at"][:10], event["amount"], event.get("metadata", {}).get("baseline", False))
+                    for event in client.events.values()
+                    if event["metric"] == "kanji"
+                )
+                self.assertEqual(
+                    kanji_events,
+                    [("2026-11-17", 1, False), ("2026-11-18", 1, False),
+                     ("2026-11-19", 1, False), ("2026-11-20", 1, False)],
+                )
+                attempts = len(client.attempts)
+                synchronize(client, db, snapshot)
+                self.assertEqual(len(client.attempts), attempts)
                 config["decks"] = []
                 synchronize(client, db, collect_snapshot(collection, config))
                 self.assertEqual(client.maturity[(snapshot.collection_id, "ja")], {})
+                self.assertFalse(any(event["metric"] == "kanji" for event in client.events.values()))
+            finally:
+                collection.close()
+
+    def test_vocabulary_only_deck_populates_kanji_metric_and_prunes_reset_cards(self):
+        with TemporaryDirectory() as directory:
+            collection = Collection(str(Path(directory) / "collection.anki2"))
+            try:
+                deck_id = collection.decks.id("Vocabulary")
+                notetype = collection.models.by_name("Basic")
+                cards = []
+                for word, rev_ms in (("日本", 1794960000000), ("日本語", 1795046400000)):
+                    note = collection.new_note(notetype)
+                    note["Front"] = word
+                    note["Back"] = "meaning"
+                    collection.add_note(note, deck_id)
+                    card = note.cards()[0]
+                    card.type = card.queue = 2
+                    card.ivl = 30
+                    collection.update_card(card)
+                    collection.db.execute(
+                        "INSERT INTO revlog (id,cid,usn,ease,ivl,lastIvl,factor,time,type) "
+                        "VALUES (?, ?, 0, 3, 1, 0, 2500, 1000, 0)",
+                        rev_ms,
+                        card.id,
+                    )
+                    cards.append(card)
+                config = {
+                    "server": {"language": "ja"},
+                    "decks": [
+                        {"deck": "Vocabulary", "category": "vocabulary", "counting": "cards", "field": "Front"},
+                    ],
+                }
+                client = FakeClient()
+                db = Path(directory) / "sync.sqlite3"
+                snapshot = collect_snapshot(collection, config)
+                synchronize(client, db, snapshot)
+                kanji_total = sum(e["amount"] for e in client.events.values() if e["metric"] == "kanji")
+                self.assertEqual(kanji_total, 3)
+                self.assertEqual(len(client.maturity[(snapshot.collection_id, "ja")]), 3)
+                attempts = len(client.attempts)
+                synchronize(client, db, snapshot)
+                self.assertEqual(len(client.attempts), attempts)
+
+                cards[1].type = cards[1].queue = 0
+                cards[1].ivl = 0
+                collection.update_card(cards[1])
+                updated = collect_snapshot(collection, config)
+                synchronize(client, db, updated)
+                kanji_total = sum(e["amount"] for e in client.events.values() if e["metric"] == "kanji")
+                self.assertEqual(kanji_total, 2)
+                self.assertEqual(len(client.maturity[(updated.collection_id, "ja")]), 2)
             finally:
                 collection.close()
 
@@ -330,7 +407,7 @@ class SyncTests(unittest.TestCase):
                 snapshot = collect_snapshot(collection, config)
                 db = Path(directory) / "sync.sqlite3"
                 first = synchronize(client, db, snapshot)
-                self.assertEqual(first["percentage"], 3.51)
+                self.assertEqual(first["percentage"], 3.52)
                 self.assertEqual(synchronize(client, db, snapshot), first)
                 def exported_intervals():
                     request = Request(client.origin + "/api/v1/me/export", headers=client.headers)
@@ -344,7 +421,7 @@ class SyncTests(unittest.TestCase):
                 logs = client._json("/logs?" + urlencode({"source":"anki", "language":"ja"}))["logs"]
                 self.assertEqual(
                     sorted((event["metric"], event["amount"]) for event in logs),
-                    [("grammar", 50.0), ("study_time", 0.001), ("vocabulary", 1)],
+                    [("grammar", 50.0), ("kanji", 2), ("study_time", 0.001), ("vocabulary", 1)],
                     json.dumps(logs),
                 )
                 self.assertTrue(all(event["id"] and event["external_id"] for event in logs))
