@@ -101,6 +101,7 @@ def _learned_items(
     entry: dict[str, Any],
     kanji_intervals: dict[str, int] | None = None,
     kanji_days: dict[str, str | None] | None = None,
+    kanji_deck_characters: set[str] | None = None,
 ) -> dict[str, str | None]:
     """Date each matching item by its earliest recorded answer among matching cards."""
     query = _combine_query(entry, _expression_filter(entry))
@@ -121,19 +122,6 @@ def _learned_items(
             *batch,
         )
         for card_id, note_id, card_type, interval, day in rows:
-            if kanji_intervals is not None and card_type != 0:
-                if note_id not in note_kanji:
-                    note = col.get_note(note_id)
-                    text = _note_value(note, field) if field else strip_html(note.fields[0])
-                    note_kanji[note_id] = {character for character in text if _is_kanji(character)}
-                days = max(1, interval) if card_type == 2 else 0
-                for character in note_kanji[note_id]:
-                    kanji_intervals[character] = max(days, kanji_intervals.get(character, 0))
-                    if kanji_days is not None and (
-                        character not in kanji_days
-                        or (day and (kanji_days[character] is None or day < kanji_days[character]))
-                    ):
-                        kanji_days[character] = day
             if day is None and card_type == 0:
                 continue
             if by_card:
@@ -149,6 +137,25 @@ def _learned_items(
                 note_items[note_id] = item
             if item and (item not in items or (day and (items[item] is None or day < items[item]))):
                 items[item] = day
+            covers_kanji = kanji_deck_characters is not None and bool(item)
+            if kanji_intervals is not None and (card_type != 0 or covers_kanji):
+                if note_id not in note_kanji:
+                    note = col.get_note(note_id)
+                    text = _note_value(note, field) if field else strip_html(note.fields[0])
+                    note_kanji[note_id] = {character for character in text if _is_kanji(character)}
+                characters = note_kanji[note_id]
+                if kanji_deck_characters is not None and covers_kanji:
+                    kanji_deck_characters.update(characters)
+                if card_type == 0:
+                    continue
+                days = max(1, interval) if card_type == 2 else 0
+                for character in characters:
+                    kanji_intervals[character] = max(days, kanji_intervals.get(character, 0))
+                    if kanji_days is not None and (
+                        character not in kanji_days
+                        or (day and (kanji_days[character] is None or day < kanji_days[character]))
+                    ):
+                        kanji_days[character] = day
     return items
 
 
@@ -216,7 +223,7 @@ def collect_snapshot(col, config: dict[str, Any]) -> Snapshot:
     language = normalize_language(config["server"]["language"])
     kanji_intervals: dict[str, int] | None = {} if language.split("-")[0] == "ja" else None
     kanji_days: dict[str, str | None] | None = {} if kanji_intervals is not None else None
-    kanji_rules: list[tuple[str, str, str]] = []
+    kanji_deck_characters: set[str] = set()
 
     for entry in config["decks"]:
         deck = entry["deck"]
@@ -242,28 +249,28 @@ def collect_snapshot(col, config: dict[str, Any]) -> Snapshot:
         else:
             query = _combine_query(entry, _expression_filter(entry))
             field = str(entry.get("field") or "").strip()
-            learned = _learned_items(col, entry, kanji_intervals, kanji_days)
-            if kanji_intervals is not None:
-                kanji_rules.append((query, "kanji_unique", field))
-            if category == "kanji" and kanji_intervals is not None:
-                continue
+            learned = _learned_items(
+                col, entry, kanji_intervals,
+                kanji_days=kanji_days if category == "vocabulary" else None,
+                kanji_deck_characters=kanji_deck_characters if category == "kanji" else None,
+            )
             rules.setdefault(category, []).append((query, counting, field))
+            if category == "vocabulary" and kanji_intervals is not None:
+                rules.setdefault("kanji", []).append((query, "kanji_from_words", field))
             items.setdefault(category, set()).update(learned)
             dates = learned_days.setdefault(category, {})
             for item, day in learned.items():
                 if day and (item not in dates or day < dates[item]):
                     dates[item] = day
 
-    if kanji_intervals is not None:
-        if kanji_intervals or starting_counts["kanji"]:
-            items["kanji"] = set(kanji_intervals)
-            learned_days["kanji"] = {
-                character: day
-                for character, day in (kanji_days or {}).items()
-                if day
-            }
-        if kanji_rules:
-            rules["kanji"] = kanji_rules
+    if kanji_days:
+        # Give a character's dedicated deck item priority over earlier vocabulary reviews.
+        extracted = {character: day for character, day in kanji_days.items()
+                     if character not in kanji_deck_characters}
+        items.setdefault("kanji", set()).update(extracted)
+        learned_days.setdefault("kanji", {}).update(
+            (character, day) for character, day in extracted.items() if day
+        )
 
     grammar = None
     if grammar_configured:
