@@ -249,11 +249,16 @@ class SyncTests(unittest.TestCase):
                 kanji = collection.decks.id("Kanji")
                 notetype = collection.models.by_name("Basic")
                 for deck, front, back, card_type, interval, rev_ms in (
-                    (vocabulary, "<b>日本</b>", "説明", 2, 45, 1795046400000),
+                    (vocabulary, "<b>日本海空川</b>", "説明", 2, 45, 1795046400000),
                     (vocabulary, "木", "tree", 1, 0, 1795132800000),
                     (vocabulary, "新", "new", 0, 0, None),
                     (kanji, "prompt", "日", 2, 10, 1794960000000),
                     (kanji, "prompt", "鬱", 2, 90, 1794873600000),
+                    (kanji, "prompt", "海", 2, 10, 1795219200000),
+                    (kanji, "prompt", "空", 2, 10, 1795219200001),
+                    (kanji, "prompt", "川", 2, 10, 1795219200002),
+                    (kanji, "prompt", "星", 2, 10, 1795219200003),
+                    (kanji, "prompt", "山", 2, 10, 1795219200004),
                 ):
                     note = collection.new_note(notetype)
                     note["Front"] = front
@@ -278,11 +283,13 @@ class SyncTests(unittest.TestCase):
                     ],
                 }
                 snapshot = collect_snapshot(collection, config)
-                self.assertEqual(snapshot.kanji_intervals, {"日": 45, "本": 45, "木": 0, "鬱": 90})
-                self.assertEqual(snapshot.items["kanji"], {"日", "本", "木", "鬱"})
+                self.assertEqual(snapshot.kanji_intervals, {
+                    "日": 45, "本": 45, "海": 45, "空": 45, "川": 45, "木": 0,
+                    "鬱": 90, "星": 10, "山": 10,
+                })
                 self.assertEqual(
-                    snapshot.learned_days["kanji"],
-                    {"鬱": "2026-11-17", "日": "2026-11-18", "本": "2026-11-19", "木": "2026-11-20"},
+                    {item for item in snapshot.items["kanji"] if not item.startswith("card:")},
+                    {"本", "木"},
                 )
                 client = FakeClient()
                 db = Path(directory) / "sync.sqlite3"
@@ -296,11 +303,22 @@ class SyncTests(unittest.TestCase):
                 self.assertEqual(
                     kanji_events,
                     [("2026-11-17", 1, False), ("2026-11-18", 1, False),
-                     ("2026-11-19", 1, False), ("2026-11-20", 1, False)],
+                     ("2026-11-19", 1, False), ("2026-11-20", 1, False), ("2026-11-21", 5, False)],
                 )
                 attempts = len(client.attempts)
                 synchronize(client, db, snapshot)
                 self.assertEqual(len(client.attempts), attempts)
+                config["extract_vocabulary_kanji"] = False
+                dedicated_only = collect_snapshot(collection, config)
+                self.assertEqual(dedicated_only.items["vocabulary"], snapshot.items["vocabulary"])
+                self.assertEqual(dedicated_only.kanji_intervals, {
+                    "日": 10, "海": 10, "空": 10, "川": 10, "鬱": 90, "星": 10, "山": 10,
+                })
+                synchronize(client, db, dedicated_only)
+                self.assertEqual(sum(e["amount"] for e in client.events.values() if e["metric"] == "kanji"), 7)
+                config["extract_vocabulary_kanji"] = True
+                synchronize(client, db, collect_snapshot(collection, config))
+                self.assertEqual(sum(e["amount"] for e in client.events.values() if e["metric"] == "kanji"), 9)
                 config["decks"] = []
                 synchronize(client, db, collect_snapshot(collection, config))
                 self.assertEqual(client.maturity[(snapshot.collection_id, "ja")], {})
