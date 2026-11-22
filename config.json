@@ -6,6 +6,7 @@
     "password": "",
     "language": "ja"
   },
+  "extract_vocabulary_kanji": true,
   "baselines": {
     "vocabulary": 0,
     "kanji": 0,

@@ -14,7 +14,7 @@ For a hosted instance, set the server URL to its final HTTPS origin. The account
 ## What sync records
 
 - Vocabulary and kanji use the UTC day of the first recorded answer on a matching card. Rules that count unique fields use the earliest answer across matching cards for that value. Sync corrects previously uploaded dates when review history is available and reconciles changes to deck rules. Starting counts and studied cards without a recorded answer are placed on that metric's earliest review day as an opening balance. If the metric has no review dates, the add-on uses the earliest available study-time day, then the existing upload date or current UTC day. A starting count applies when the metric first syncs.
-- For Japanese, the kanji metric counts dedicated Kanji decks using their configured counting mode and review dates. It also adds distinct kanji from studied vocabulary that are not covered by counted Kanji deck items, dated by their first matching vocabulary review.
+- For Japanese, the kanji metric counts dedicated Kanji decks using their configured counting mode and review dates. It also adds distinct kanji from studied vocabulary that are not covered by counted Kanji deck items, dated by their first matching vocabulary review. In **Tools > Shinchoku: Configure > Decks**, clear **Extract kanji from vocabulary (Japanese)** to remove vocabulary-derived characters from the metric and grid on the next sync.
 - Overlapping deck rules are deduplicated within a metric and counting mode. Use the same counting mode for overlapping rules. Unique-by-field matching ignores surrounding whitespace, repeated whitespace, HTML and letter case. Field contents stay in Anki.
 - Grammar rules send a snapshot of the percentage of matching cards that have been studied. Overlapping grammar rules count each card once. If you have no grammar rules, a nonzero grammar baseline supplies a snapshot.
 - The add-on keeps a local sync history in `user_files/sync.sqlite3`, separate from your credentials. It retries interrupted uploads with the same external IDs and records the event UUIDs returned by the server. Keep that file when reinstalling the add-on. Use one Anki installation to upload each collection for a given Shinchoku account and language.
@@ -38,7 +38,8 @@ When log encryption is enabled in Shinchoku under **Settings → Data**, enter t
 
 A server with kanji-grid support receives a current maturity snapshot during
 Japanese syncs. Shinchoku uses the longest Anki review interval observed for
-each kanji across your configured vocabulary and kanji decks. Cards in learning
+each kanji across your configured kanji decks and, when extraction is enabled,
+your vocabulary decks. Cards in learning
 or relearning count as less than one day, and new cards do not contribute.
 Each rule reads its selected field, or the note's first field if no field is
 selected. Use rules and fields that contain the written word or kanji.

@@ -222,7 +222,8 @@ def collect_snapshot(col, config: dict[str, Any]) -> Snapshot:
     grammar_configured = False
     language = normalize_language(config["server"]["language"])
     kanji_intervals: dict[str, int] | None = {} if language.split("-")[0] == "ja" else None
-    kanji_days: dict[str, str | None] | None = {} if kanji_intervals is not None else None
+    extract_vocabulary_kanji = kanji_intervals is not None and config.get("extract_vocabulary_kanji", True)
+    kanji_days: dict[str, str | None] | None = {} if extract_vocabulary_kanji else None
     kanji_deck_characters: set[str] = set()
 
     for entry in config["decks"]:
@@ -250,12 +251,12 @@ def collect_snapshot(col, config: dict[str, Any]) -> Snapshot:
             query = _combine_query(entry, _expression_filter(entry))
             field = str(entry.get("field") or "").strip()
             learned = _learned_items(
-                col, entry, kanji_intervals,
+                col, entry, kanji_intervals if category == "kanji" or extract_vocabulary_kanji else None,
                 kanji_days=kanji_days if category == "vocabulary" else None,
                 kanji_deck_characters=kanji_deck_characters if category == "kanji" else None,
             )
             rules.setdefault(category, []).append((query, counting, field))
-            if category == "vocabulary" and kanji_intervals is not None:
+            if category == "vocabulary" and extract_vocabulary_kanji:
                 rules.setdefault("kanji", []).append((query, "kanji_from_words", field))
             items.setdefault(category, set()).update(learned)
             dates = learned_days.setdefault(category, {})

@@ -92,6 +92,11 @@ class SettingsDialog(QDialog):
         decks_group = QGroupBox("Decks")
         decks_layout = QVBoxLayout(decks_group)
 
+        self.extract_vocabulary_kanji = QCheckBox("Extract kanji from vocabulary (Japanese)")
+        self.extract_vocabulary_kanji.setChecked(bool(self.config.get("extract_vocabulary_kanji", True)))
+        self.extract_vocabulary_kanji.setToolTip("Include vocabulary kanji in the kanji metric and grid.")
+        decks_layout.addWidget(self.extract_vocabulary_kanji)
+
         self.table = QTableWidget(0, 7)
         self.table.setHorizontalHeaderLabels(
             [
@@ -317,6 +322,7 @@ class SettingsDialog(QDialog):
             return
 
         self.config["server"] = server
+        self.config["extract_vocabulary_kanji"] = self.extract_vocabulary_kanji.isChecked()
         self.config["decks"] = [dict(entry) for entry in self.decks]
         self.config["baselines"] = {
             category: self.baseline_spins[category].value() for category in CATEGORIES

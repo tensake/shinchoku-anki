@@ -308,6 +308,17 @@ class SyncTests(unittest.TestCase):
                 attempts = len(client.attempts)
                 synchronize(client, db, snapshot)
                 self.assertEqual(len(client.attempts), attempts)
+                config["extract_vocabulary_kanji"] = False
+                dedicated_only = collect_snapshot(collection, config)
+                self.assertEqual(dedicated_only.items["vocabulary"], snapshot.items["vocabulary"])
+                self.assertEqual(dedicated_only.kanji_intervals, {
+                    "日": 10, "海": 10, "空": 10, "川": 10, "鬱": 90, "星": 10, "山": 10,
+                })
+                synchronize(client, db, dedicated_only)
+                self.assertEqual(sum(e["amount"] for e in client.events.values() if e["metric"] == "kanji"), 7)
+                config["extract_vocabulary_kanji"] = True
+                synchronize(client, db, collect_snapshot(collection, config))
+                self.assertEqual(sum(e["amount"] for e in client.events.values() if e["metric"] == "kanji"), 9)
                 config["decks"] = []
                 synchronize(client, db, collect_snapshot(collection, config))
                 self.assertEqual(client.maturity[(snapshot.collection_id, "ja")], {})
