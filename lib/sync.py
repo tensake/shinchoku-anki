@@ -212,13 +212,15 @@ def _queue_events(db: sqlite3.Connection, scope: str, snapshot: Snapshot) -> Non
                 "SELECT fingerprint FROM deck_rules WHERE scope = ? AND metric = ?", (scope, metric)
             ).fetchone()
             changed = fingerprint is not None and (not stored or stored[0] != fingerprint)
-            if changed:
+            prune = changed or (metric == "kanji" and snapshot.kanji_intervals is not None)
+            if prune:
                 db.executemany(
                     "DELETE FROM seen WHERE scope = ? AND metric = ? AND item = ?",
                     ((scope, metric, item) for (item,) in db.execute(
                         "SELECT item FROM seen WHERE scope = ? AND metric = ?", (scope, metric)
                     ).fetchall() if item not in items),
                 )
+            if changed:
                 db.execute(
                     """INSERT INTO deck_rules (scope, metric, fingerprint) VALUES (?, ?, ?)
                        ON CONFLICT (scope, metric) DO UPDATE SET fingerprint = excluded.fingerprint""",
